@@ -272,22 +272,11 @@ pub fn satisfies_credential_query(
 /// Whether `presented`, the data of a credential as presented, satisfies `credential_query` as a Verifier evaluates
 /// it: every claims query in `claims`, whichever `claim_sets` option names it, has to fit the data.
 pub fn presentation_satisfies(credential_query: &CredentialQuery, presented: &Value) -> bool {
-    evaluate_presented(credential_query, presented).is_some_and(|evaluation| evaluation.unwrap_or(false))
-}
-
-/// Whether every claims query in `credential_query`, whichever `claim_sets` option names it, fits `presented`, the
-/// data of a credential as presented: a path that does not fit makes a Verifier reject the presentation (OpenID4VP
-/// 1.0, Section 7.1.1).
-pub fn presentation_fits(credential_query: &CredentialQuery, presented: &Value) -> bool {
-    evaluate_presented(credential_query, presented).is_some_and(|evaluation| evaluation.is_ok())
-}
-
-fn evaluate_presented(
-    credential_query: &CredentialQuery,
-    presented: &Value,
-) -> Option<Result<bool, oid4vp::dcql_evaluation::DcqlEvaluationError>> {
-    let decoded_presentations = DecodedPresentations::try_new(vec![presented.as_object()?.clone()]).ok()?;
-    Some(evaluate_credential_query(credential_query, &decoded_presentations))
+    presented
+        .as_object()
+        .and_then(|presented| DecodedPresentations::try_new(vec![presented.clone()]).ok())
+        .and_then(|decoded_presentations| evaluate_credential_query(credential_query, &decoded_presentations).ok())
+        .unwrap_or(false)
 }
 
 /// The data a Verifier evaluates the query against when the stored credential with `credential_data` is presented for

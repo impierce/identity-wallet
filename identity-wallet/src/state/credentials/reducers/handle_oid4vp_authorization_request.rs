@@ -17,7 +17,7 @@ use crate::{
         credentials::{
             actions::credentials_selected::{CredentialSelection, CredentialsSelected},
             credential_query_matching::{
-                credential_data, credential_query_types_key, presentation_fits, satisfies_credential_query,
+                credential_data, credential_query_types_key, presentation_satisfies, satisfies_credential_query,
             },
             selective_disclosure::{
                 claims_to_disclose, conceal_unrequested_claims, sd_jwt_payload, supports_selective_disclosure,
@@ -314,11 +314,12 @@ fn presented_credential(
         .map(|index| &claims[index].path)
         .collect();
     let presented = conceal_unrequested_claims(sd_jwt, &credential_query.format, &claim_paths)?;
-    // A value left in the presentation that does not fit a claims path makes the Verifier reject it (OpenID4VP 1.0,
-    // Section 7.1.1), whichever `claim_sets` option names the path.
-    if !presentation_fits(credential_query, &sd_jwt_payload(&presented)?) {
+    // The Verifier evaluates the query against the presentation: a value left in it that does not fit a claims path,
+    // whichever `claim_sets` option names the path, aborts processing (OpenID4VP 1.0, Section 7.1.1), and concealing
+    // array elements shifts the indices of the others, so a requested claim can be missing.
+    if !presentation_satisfies(credential_query, &sd_jwt_payload(&presented)?) {
         return Err(AppError::MissingRequiredCredentialError(format!(
-            "The presentation does not fit credential query {}",
+            "The presentation does not satisfy credential query {}",
             credential_query.id.as_ref()
         )));
     }
@@ -587,7 +588,7 @@ mod tests {
     use super::*;
     use crate::state::credentials::selective_disclosure::tests::{disclosed_claim_names, unsigned_sd_jwt, DC_SD_JWT};
     use crate::state::credentials::{CredentialFormats, DisplayCredential};
-    use identity_kit::sd_jwt_vc::ClaimPath;
+    use identity_kit::sd_jwt_vc::{ClaimPath, PathComponent};
     use serde_json::json;
 
     #[test]
@@ -600,12 +601,12 @@ mod tests {
             },
         };
         let without_claims: CredentialQuery =
-            serde_json::from_value(json!({ "id": "pid", "format": "dc+sd-jwt", "meta": { "vct_values": [] } }))
+            serde_json::from_value(json!({ "id": "pid", "format": "dc+sd-jwt", "meta": { "vct_values": ["http://localhost:3033/vct/U0QtSldU/0"] } }))
                 .unwrap();
         let with_claims: CredentialQuery = serde_json::from_value(json!({
             "id": "pid",
             "format": "dc+sd-jwt",
-            "meta": { "vct_values": [] },
+            "meta": { "vct_values": ["http://localhost:3033/vct/U0QtSldU/0"] },
             "claims": [{ "path": ["first_name"] }]
         }))
         .unwrap();
@@ -650,6 +651,44 @@ mod tests {
         assert!(presented_credential(&credential_query, &record("nationalities"), None).is_ok());
         assert!(matches!(
             presented_credential(&credential_query, &record("birthdate"), None),
+            Err(AppError::MissingRequiredCredentialError(_))
+        ));
+    }
+
+    #[test]
+    fn a_presentation_missing_a_requested_claim_after_concealment_is_refused() {
+        // Both elements of `items` are selectively disclosable. Presenting only the second leaves `["second"]`, so
+        // `["credentialSubject", "items", 1]` selects nothing in the presentation.
+        let element = |index| {
+            ClaimPath::new([
+                PathComponent::from("credentialSubject"),
+                PathComponent::from("items"),
+                PathComponent::Index(index),
+            ])
+        };
+        let record = VerifiableCredentialRecord {
+            verifiable_credential: json!(unsigned_sd_jwt(
+                json!({ "type": ["VerifiableCredential"], "credentialSubject": { "items": ["first", "second"] } }),
+                vec![element(0), element(1)]
+            )),
+            display_credential: DisplayCredential {
+                format: CredentialFormats::VcSdJwt(()),
+                ..Default::default()
+            },
+        };
+        let credential_query = |index: usize| -> CredentialQuery {
+            serde_json::from_value(json!({
+                "id": "items",
+                "format": "vc+sd-jwt",
+                "meta": { "type_values": [["VerifiableCredential"]] },
+                "claims": [{ "path": ["credentialSubject", "items", index] }]
+            }))
+            .unwrap()
+        };
+
+        assert!(presented_credential(&credential_query(0), &record, None).is_ok());
+        assert!(matches!(
+            presented_credential(&credential_query(1), &record, None),
             Err(AppError::MissingRequiredCredentialError(_))
         ));
     }
