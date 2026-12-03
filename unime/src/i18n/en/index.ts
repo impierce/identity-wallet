@@ -437,6 +437,7 @@ const en = {
     DETAILS: {
       TITLE: 'Connection details',
       DID: 'DID',
+      ENTITY_ID: 'Entity Identifier',
       VIEW_ON_EXPLORER: 'View on explorer',
     },
   },

@@ -19,6 +19,7 @@ const base: AcceptConnectionPrompt = {
     redirect_uri: 'https://www.bestdex.com/callback',
     // A DID, or `null` for an OID4VCI issuer that publishes no DID document (see `unverified-issuer`).
     client_id: 'did:web:bestdex.com',
+    identified_by_entity_id: false,
   },
   domain_validation: { status: 'Success', url: 'https://www.bestdex.com/' },
   linked_verifiable_presentations: [],
@@ -233,6 +234,13 @@ export const mocks = {
     ...withClientMetadata({ client_id: null }),
     domain_validation: { status: 'Unknown', url: 'https://www.bestdex.com/' },
   },
+  // A verifier with the `openid_federation:` Client Identifier Prefix: no DID, authenticated by its Entity Identifier
+  // (ADR 0007), so no "identity not verified" warning.
+  'federation-verifier': withClientMetadata({
+    client_id: null,
+    entity_id: 'https://www.bestdex.com',
+    identified_by_entity_id: true,
+  }),
   'long-name': withClientMetadata({ client_name: 'Stichting Nederlandse Organisatie voor Wetenschappelijk Onderzoek' }),
   'no-logo': withClientMetadata({ logo_uri: null }),
   // A `connection_url` that does not parse: `hostname` gives up, so the domain line

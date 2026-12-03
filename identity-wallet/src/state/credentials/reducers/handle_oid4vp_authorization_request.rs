@@ -16,8 +16,12 @@ use crate::{
         },
         credentials::{
             actions::credentials_selected::{CredentialSelection, CredentialsSelected},
-            credential_query_matching::{credential_data, credential_query_types_key, satisfies_credential_query},
-            selective_disclosure::{claims_to_disclose, conceal_unrequested_claims, supports_selective_disclosure},
+            credential_query_matching::{
+                credential_data, credential_query_types_key, presentation_satisfies, satisfies_credential_query,
+            },
+            selective_disclosure::{
+                claims_to_disclose, conceal_unrequested_claims, sd_jwt_payload, supports_selective_disclosure,
+            },
             VerifiableCredentialRecord,
         },
         interaction_result::{InteractionKind, InteractionOutcome, InteractionResult},
@@ -309,7 +313,17 @@ fn presented_credential(
         .into_iter()
         .map(|index| &claims[index].path)
         .collect();
-    conceal_unrequested_claims(sd_jwt, &credential_query.format, &claim_paths).map(Value::String)
+    let presented = conceal_unrequested_claims(sd_jwt, &credential_query.format, &claim_paths)?;
+    // The Verifier evaluates the query against the presentation: a value left in it that does not fit a claims path,
+    // whichever `claim_sets` option names the path, aborts processing (OpenID4VP 1.0, Section 7.1.1), and concealing
+    // array elements shifts the indices of the others, so a requested claim can be missing.
+    if !presentation_satisfies(credential_query, &sd_jwt_payload(&presented)?) {
+        return Err(AppError::MissingRequiredCredentialError(format!(
+            "The presentation does not satisfy credential query {}",
+            credential_query.id.as_ref()
+        )));
+    }
+    Ok(Value::String(presented))
 }
 
 #[tracing::instrument(skip_all)]
@@ -321,14 +335,16 @@ pub async fn update_history_and_connections(
     history: &mut Vec<HistoryEvent>,
 ) -> Result<(), AppError> {
     let client_metadata = &pending_connection_data.client_metadata;
-    let previously_connected = client_metadata
-        .client_id
-        .as_ref()
-        .is_some_and(|client_id| connections.contains(client_id.as_str()));
+    let previously_connected = connections.position_of(client_metadata).is_some();
     let connection = connections.update_last_interaction_or_insert_new(pending_connection_data)?;
     connection.last_shared_credentials.extend(last_shared);
 
-    if let Some(logo_uri) = client_metadata.logo_uri.clone() {
+    // A verifier using an issuer's connection keeps the issuer's logo.
+    if let Some(logo_uri) = client_metadata
+        .logo_uri
+        .clone()
+        .filter(|_| !connection.stays_issuers(client_metadata))
+    {
         persist_asset(&hash(logo_uri.as_str()), &connection.id).ok();
     }
 
@@ -572,8 +588,9 @@ async fn get_vp_token(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::credentials::selective_disclosure::tests::{disclosed_claim_names, DC_SD_JWT};
+    use crate::state::credentials::selective_disclosure::tests::{disclosed_claim_names, unsigned_sd_jwt, DC_SD_JWT};
     use crate::state::credentials::{CredentialFormats, DisplayCredential};
+    use identity_kit::sd_jwt_vc::{ClaimPath, PathComponent};
     use serde_json::json;
 
     #[test]
@@ -586,12 +603,12 @@ mod tests {
             },
         };
         let without_claims: CredentialQuery =
-            serde_json::from_value(json!({ "id": "pid", "format": "dc+sd-jwt", "meta": { "vct_values": [] } }))
+            serde_json::from_value(json!({ "id": "pid", "format": "dc+sd-jwt", "meta": { "vct_values": ["http://localhost:3033/vct/U0QtSldU/0"] } }))
                 .unwrap();
         let with_claims: CredentialQuery = serde_json::from_value(json!({
             "id": "pid",
             "format": "dc+sd-jwt",
-            "meta": { "vct_values": [] },
+            "meta": { "vct_values": ["http://localhost:3033/vct/U0QtSldU/0"] },
             "claims": [{ "path": ["first_name"] }]
         }))
         .unwrap();
@@ -601,6 +618,81 @@ mod tests {
 
         let presented = presented_credential(&with_claims, &record, None).unwrap();
         assert_eq!(disclosed_claim_names(presented.as_str().unwrap()), vec!["first_name"]);
+    }
+
+    #[test]
+    fn a_presentation_keeping_a_value_that_does_not_fit_a_claims_path_is_refused() {
+        // `nationalities` is a string, not an array: `["credentialSubject", "nationalities", null]` aborts the
+        // Verifier's processing (OpenID4VP 1.0, Section 7.1.1) unless the value is left out.
+        let credential = json!({
+            "type": ["VerifiableCredential"],
+            "credentialSubject": { "nationalities": "NL", "birthdate": "1990-01-01" }
+        });
+        let record = |concealed: &str| VerifiableCredentialRecord {
+            verifiable_credential: json!(unsigned_sd_jwt(
+                credential.clone(),
+                vec![ClaimPath::new(["credentialSubject", concealed])]
+            )),
+            display_credential: DisplayCredential {
+                format: CredentialFormats::VcSdJwt(()),
+                ..Default::default()
+            },
+        };
+        let credential_query: CredentialQuery = serde_json::from_value(json!({
+            "id": "pid",
+            "format": "vc+sd-jwt",
+            "meta": { "type_values": [["VerifiableCredential"]] },
+            "claims": [
+                { "id": "nationality", "path": ["credentialSubject", "nationalities", null] },
+                { "id": "birthdate", "path": ["credentialSubject", "birthdate"] }
+            ],
+            "claim_sets": [["nationality"], ["birthdate"]]
+        }))
+        .unwrap();
+
+        assert!(presented_credential(&credential_query, &record("nationalities"), None).is_ok());
+        assert!(matches!(
+            presented_credential(&credential_query, &record("birthdate"), None),
+            Err(AppError::MissingRequiredCredentialError(_))
+        ));
+    }
+
+    #[test]
+    fn a_presentation_missing_a_requested_claim_after_concealment_is_refused() {
+        // Both elements of `items` are selectively disclosable. Presenting only the second leaves `["second"]`, so
+        // `["credentialSubject", "items", 1]` selects nothing in the presentation.
+        let element = |index| {
+            ClaimPath::new([
+                PathComponent::from("credentialSubject"),
+                PathComponent::from("items"),
+                PathComponent::Index(index),
+            ])
+        };
+        let record = VerifiableCredentialRecord {
+            verifiable_credential: json!(unsigned_sd_jwt(
+                json!({ "type": ["VerifiableCredential"], "credentialSubject": { "items": ["first", "second"] } }),
+                vec![element(0), element(1)]
+            )),
+            display_credential: DisplayCredential {
+                format: CredentialFormats::VcSdJwt(()),
+                ..Default::default()
+            },
+        };
+        let credential_query = |index: usize| -> CredentialQuery {
+            serde_json::from_value(json!({
+                "id": "items",
+                "format": "vc+sd-jwt",
+                "meta": { "type_values": [["VerifiableCredential"]] },
+                "claims": [{ "path": ["credentialSubject", "items", index] }]
+            }))
+            .unwrap()
+        };
+
+        assert!(presented_credential(&credential_query(0), &record, None).is_ok());
+        assert!(matches!(
+            presented_credential(&credential_query(1), &record, None),
+            Err(AppError::MissingRequiredCredentialError(_))
+        ));
     }
 
     #[test]
@@ -628,6 +720,44 @@ mod tests {
                 "iat": 1_700_000_000,
                 "exp": 1_700_000_600
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn sharing_with_a_federation_verifier_records_a_connection_without_did() {
+        let pending_connection_data = PendingConnectionData {
+            client_metadata: crate::state::user_prompt::ClientMetadata {
+                client_name: "Federated Verifier".to_string(),
+                logo_uri: None,
+                connection_url: "https://verifier.example".to_string(),
+                redirect_uri: Some("https://verifier.example/response".to_string()),
+                client_id: None,
+                entity_id: Some("https://verifier.example".to_string()),
+                identified_by_entity_id: true,
+            },
+            domain_validation: None,
+            linked_verifiable_presentations: None,
+            ecosystems: None,
+            ecosystems_check: None,
+        };
+        let (mut connections, mut history) = (Connections::new(), Vec::new());
+
+        for _ in 0..2 {
+            update_history_and_connections(vec![], vec![], &pending_connection_data, &mut connections, &mut history)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(connections.0.len(), 1);
+        assert_eq!(connections.0[0].did, None);
+        let event_types: Vec<_> = history.iter().map(|event| event.event_type.clone()).collect();
+        assert_eq!(
+            event_types,
+            vec![
+                EventType::ConnectionAdded,
+                EventType::CredentialsShared,
+                EventType::CredentialsShared
+            ]
         );
     }
 }

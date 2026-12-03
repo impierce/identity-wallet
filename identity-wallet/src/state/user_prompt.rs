@@ -87,10 +87,15 @@ pub struct ClientMetadata {
     /// The counterparty's OpenID Federation Entity Identifier, where it differs from `connection_url`: an OID4VCI
     /// issuer's `credential_issuer`, as received (DIIP v5, Appendix B, "Entity Identifier"). Its Entity Configuration
     /// is at this identifier with `/.well-known/openid-federation` appended, path included (OpenID Federation 1.0,
-    /// Section 9). `None` for a verifier: its federation is looked up at `connection_url`.
+    /// Section 9). For a verifier, the Entity Identifier of its `openid_federation:` Client Identifier; `None` for one
+    /// identified by a DID: its federation is looked up at `connection_url`.
     #[ts(optional)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entity_id: Option<String>,
+    /// The counterparty is a verifier identified by its Entity Identifier (`entity_id`), authenticated through OpenID
+    /// Federation, and has no DID (`openid_federation:` Client Identifier Prefix, ADR 0007).
+    #[serde(default)]
+    pub identified_by_entity_id: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, TS)]
@@ -161,6 +166,7 @@ mod tests {
                 redirect_uri: Some("https://example.com".to_string()),
                 client_id: Some("did:example:123".parse().unwrap()),
                 entity_id: None,
+                identified_by_entity_id: false,
             },
             connection_data: None,
             domain_validation: Box::new(ValidationResult {
@@ -176,7 +182,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&prompt).unwrap(),
-            r#"{"type":"accept-connection","client_metadata":{"client_name":"Test Client","logo_uri":null,"connection_url":"https://example.com","redirect_uri":"https://example.com","client_id":"did:example:123"},"domain_validation":{"status":"Unknown","url":"https://example.com/"}}"#
+            r#"{"type":"accept-connection","client_metadata":{"client_name":"Test Client","logo_uri":null,"connection_url":"https://example.com","redirect_uri":"https://example.com","client_id":"did:example:123","identified_by_entity_id":false},"domain_validation":{"status":"Unknown","url":"https://example.com/"}}"#
         );
     }
 
