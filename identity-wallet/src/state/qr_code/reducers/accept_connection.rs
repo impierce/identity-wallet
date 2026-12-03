@@ -77,7 +77,10 @@ pub async fn accept_connection(state: AppState, action: Action) -> Result<AppSta
         };
 
         let (client_metadata, active_flow) = get_client_metadata_init_active_flow(parsed_qr_code.clone()).await?;
-        info!("Retrieved client metadata: {client_metadata:?}");
+        info!(
+            "Retrieved client metadata of {}",
+            crate::logging::url_host(&client_metadata.connection_url)
+        );
         crate::log_payload!("Initializing active flow: {active_flow:?}");
 
         // `None` for an OID4VCI issuer that publishes no DID document: its identity stays unverified until the

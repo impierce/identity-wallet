@@ -91,7 +91,10 @@ pub(crate) async fn resolve(client_id: &str) -> Result<FederationVerifier, AppEr
 }
 
 async fn resolve_entity(entity_id: &str, host: &str) -> Result<FederationVerifier, AppError> {
-    let federation_client = FederationClient::with_http_client(PublicDestinationHttpClient);
+    // Refuses a redirect to another origin: the Entity Configuration, and the keys in it, are the ones served at the
+    // Entity Identifier. Each document is fetched once, so the Entity Configuration read without a Trust Chain is
+    // the one discovery read.
+    let federation_client = FederationClient::with_http_client(EntityResolutionHttpClient::default());
     let entity =
         EntityId::parse(entity_id).map_err(|_| untrusted("The Entity Identifier of the Verifier is not a URL"))?;
 
