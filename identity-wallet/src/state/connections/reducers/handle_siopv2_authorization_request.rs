@@ -57,7 +57,13 @@ pub async fn handle_siopv2_authorization_request(state: AppState, action: Action
         let mut connections = state.connections;
         let connection = connections.update_last_interaction_or_insert_new(&pending_connection_data)?;
 
-        if let Some(logo_uri) = pending_connection_data.client_metadata.logo_uri {
+        // A verifier using an issuer's connection keeps the issuer's logo.
+        let client_metadata = &pending_connection_data.client_metadata;
+        if let Some(logo_uri) = client_metadata
+            .logo_uri
+            .clone()
+            .filter(|_| !connection.stays_issuers(client_metadata))
+        {
             persist_asset(&hash(logo_uri.as_str()), &connection.id).ok();
         }
 

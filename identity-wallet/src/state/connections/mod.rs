@@ -8,7 +8,7 @@ use crate::state::{
         validate_linked_verifiable_presentations::LinkedVerifiableCredentialData,
     },
     qr_code::reducers::accept_connection::EcosystemsUnavailable,
-    user_prompt::EcosystemProfile,
+    user_prompt::{ClientMetadata, EcosystemProfile},
 };
 
 use super::{
@@ -98,8 +98,7 @@ impl Connections {
             // A verifier with the same DID knows no Entity Identifier, and its ecosystems were looked up at its URL: the
             // connection stays the issuer's, with its Entity Identifier, display data and the ecosystems found at it.
             // With issuers sharing the DID, the verifier would otherwise rename whichever was used last.
-            let stays_issuers = client_metadata.entity_id.is_none() && connection.entity_id.is_some();
-            if !stays_issuers {
+            if !connection.stays_issuers(client_metadata) {
                 // The `id` is kept even if the name or url changed, since history events and credentials refer to it.
                 connection.name = name.to_string();
                 connection.url = url.to_string();
@@ -226,6 +225,12 @@ impl Connection {
             domain_validation,
             last_shared_credentials: HashMap::new(),
         }
+    }
+
+    /// Whether the connection stays an issuer's when a counterparty with `client_metadata` interacts under its DID: a
+    /// verifier knows no Entity Identifier, so it changes neither the issuer's display data nor its logo.
+    pub fn stays_issuers(&self, client_metadata: &ClientMetadata) -> bool {
+        client_metadata.entity_id.is_none() && self.entity_id.is_some()
     }
 
     pub fn update_last_interaction_time(&mut self) {
@@ -463,6 +468,8 @@ mod tests {
         assert_eq!(verifier.entity_id.as_deref(), Some("https://agent.example/tenants/a"));
         assert_eq!(verifier.name, "A");
         assert_ne!(verifier.last_interacted, "2026-01-02T00:00:00+00:00");
+        assert!(verifier.stays_issuers(&tenant("Verifier", None).client_metadata));
+        assert!(!verifier.stays_issuers(&tenant("A", Some("https://agent.example/tenants/a")).client_metadata));
         assert_eq!(connections.0[1].name, "B");
 
         // Fractions of seconds and other offsets compare as times, not as text.

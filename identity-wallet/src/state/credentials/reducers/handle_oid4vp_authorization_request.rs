@@ -329,7 +329,12 @@ pub async fn update_history_and_connections(
     let connection = connections.update_last_interaction_or_insert_new(pending_connection_data)?;
     connection.last_shared_credentials.extend(last_shared);
 
-    if let Some(logo_uri) = client_metadata.logo_uri.clone() {
+    // A verifier using an issuer's connection keeps the issuer's logo.
+    if let Some(logo_uri) = client_metadata
+        .logo_uri
+        .clone()
+        .filter(|_| !connection.stays_issuers(client_metadata))
+    {
         persist_asset(&hash(logo_uri.as_str()), &connection.id).ok();
     }
 
