@@ -7,7 +7,9 @@ use crate::{
         actions::{listen, Action},
         connections::EcosystemsCheck,
         credentials::actions::refresh_credential_ecosystems::{RefreshCredentialEcosystems, ResolvedEcosystems},
-        qr_code::reducers::accept_connection::{discover_ecosystems_within, EcosystemsUnavailable},
+        qr_code::reducers::accept_connection::{
+            discover_ecosystems_within, federation_entity_id, EcosystemsUnavailable,
+        },
         user_prompt::EcosystemProfile,
         AppState,
     },
@@ -58,7 +60,8 @@ pub async fn refresh_credential_ecosystems(state: AppState, action: Action) -> R
     Ok(AppState { connections, ..state })
 }
 
-/// The id and URL of the connection to the issuer of the credential with `credential_id`, if it has one.
+/// The id of the connection to the issuer of the credential with `credential_id`, if it has one, and where its
+/// ecosystems are resolved: its Entity Identifier, else its URL.
 pub(crate) fn issuer_connection(state: &AppState, credential_id: &str) -> Option<(String, url::Url)> {
     let Some(credential) = state
         .credentials
@@ -84,7 +87,12 @@ pub(crate) fn issuer_connection(state: &AppState, credential_id: &str) -> Option
             )
         })
         .ok()
-        .map(|url| (connection.id.clone(), url))
+        .map(|url| {
+            (
+                connection.id.clone(),
+                federation_entity_id(connection.entity_id.as_deref(), &url),
+            )
+        })
 }
 
 /// How long discovery may take in total, after which the ecosystems count as unconfirmed. Its requests run one after
@@ -191,6 +199,27 @@ mod tests {
             .await
             .unwrap();
 
+        let connection = &state.connections.0[0];
+        assert_eq!(connection.ecosystems, Some(vec![ecosystem("Ecosystem One")]));
+        assert!(!connection.ecosystems_check.as_ref().unwrap().resolved);
+    }
+
+    #[tokio::test]
+    async fn the_ecosystems_are_resolved_at_the_connection_entity_id() {
+        // A multi-tenant agent: the tenant's Entity Configuration is under its path, the host serves none.
+        let issuer = MockServer::start().await;
+        Mock::given(path("/tenants/a/.well-known/openid-federation"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1..)
+            .mount(&issuer)
+            .await;
+        let mut state = state(&issuer.uri(), Some(CONNECTION_ID));
+        state.connections.0[0].entity_id = Some(format!("{}/tenants/a", issuer.uri()));
+
+        let state = refresh_credential_ecosystems(state, refresh()).await.unwrap();
+
+        // The tenant's unreachable Entity Configuration leaves the ecosystems unconfirmed; the host's missing one would
+        // have dropped them.
         let connection = &state.connections.0[0];
         assert_eq!(connection.ecosystems, Some(vec![ecosystem("Ecosystem One")]));
         assert!(!connection.ecosystems_check.as_ref().unwrap().resolved);

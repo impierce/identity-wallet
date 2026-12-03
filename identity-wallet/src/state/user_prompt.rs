@@ -84,6 +84,13 @@ pub struct ClientMetadata {
     /// publishes no `/.well-known/did.json` gets its DID only from the credential it signs (ADR 0005).
     #[ts(type = "string | null")]
     pub client_id: Option<Did>,
+    /// The counterparty's OpenID Federation Entity Identifier, where it differs from `connection_url`: an OID4VCI
+    /// issuer's `credential_issuer`, as received (DIIP v5, Appendix B, "Entity Identifier"). Its Entity Configuration
+    /// is at this identifier with `/.well-known/openid-federation` appended, path included (OpenID Federation 1.0,
+    /// Section 9). `None` for a verifier: its federation is looked up at `connection_url`.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, TS)]
@@ -153,6 +160,7 @@ mod tests {
                 connection_url: "https://example.com".to_string(),
                 redirect_uri: Some("https://example.com".to_string()),
                 client_id: Some("did:example:123".parse().unwrap()),
+                entity_id: None,
             },
             connection_data: None,
             domain_validation: Box::new(ValidationResult {

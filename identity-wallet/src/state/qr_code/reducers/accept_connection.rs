@@ -90,12 +90,11 @@ pub async fn accept_connection(state: AppState, action: Action) -> Result<AppSta
                 client_metadata.connection_url.clone()
             ))
         })?;
+        let entity_id = federation_entity_id(client_metadata.entity_id.as_deref(), &url);
 
         // Discovery does not depend on the checks of the connection's identity, so it runs alongside them.
-        let discovery = tokio::spawn({
-            let url = url.clone();
-            async move { discover_ecosystems_within(&url, PROMPT_ECOSYSTEMS_TIMEOUT).await }
-        });
+        let discovery =
+            tokio::spawn(async move { discover_ecosystems_within(&entity_id, PROMPT_ECOSYSTEMS_TIMEOUT).await });
 
         let state_guard = state.core_utils.managers.lock().await;
         let subject = state_guard
@@ -335,6 +334,7 @@ async fn get_siopv2_client_metadata(
                 connection_url: connection_url.clone(),
                 client_id: Some(client_id.clone()),
                 redirect_uri: Some(redirect_uri.to_string()),
+                entity_id: None,
             }
         }
         ClientMetadataResource::ClientMetadataUri(_) => {
@@ -372,6 +372,7 @@ pub(crate) async fn get_oid4vp_client_metadata(
                 connection_url: connection_url.clone(),
                 client_id: Some(client_id),
                 redirect_uri: Some(redirect_uri.to_string()),
+                entity_id: None,
             }
         }
         ClientMetadataResource::ClientMetadataUri(_) => {
@@ -442,7 +443,17 @@ async fn get_oid4vci_client_metadata(credential_offer: &CredentialOfferParameter
         connection_url,
         logo_uri,
         client_id,
+        // As received, not the normalized URL: a trailing slash is part of the identifier (OpenID4VCI 1.0, 12.2.4).
+        entity_id: Some(credential_issuer.to_string()),
     })
+}
+
+/// Where an OpenID Federation Entity Configuration is looked up: at the Entity Identifier when one is known and is a
+/// URL (an OID4VCI issuer's `credential_issuer`, path included), else at `fallback`, the connection's URL.
+pub(crate) fn federation_entity_id(entity_id: Option<&str>, fallback: &url::Url) -> url::Url {
+    entity_id
+        .and_then(|entity_id| url::Url::parse(entity_id).ok())
+        .unwrap_or_else(|| fallback.clone())
 }
 
 fn strip_client_id_prefix(client_id: &str) -> String {
@@ -1008,6 +1019,38 @@ mod tests {
             .join("tmp")
             .join(format!("{}.png", hash(&issuer_logo_uri)));
         assert!(downloaded_logo.exists());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_credential_issuer_with_its_path_is_the_federation_entity_id() {
+        *ASSETS_DIR.lock().unwrap() = TempDir::new().unwrap().keep();
+        // A multi-tenant agent: the tenant is in the path, so the origin names no issuer.
+        let mock_server = MockServer::start().await;
+        let credential_issuer = format!("{}/tenants/a", mock_server.uri());
+
+        let client_metadata = get_oid4vci_client_metadata(&credential_offer(&credential_issuer))
+            .await
+            .unwrap();
+
+        assert_eq!(client_metadata.connection_url, mock_server.uri());
+        assert_eq!(client_metadata.entity_id.as_deref(), Some(credential_issuer.as_str()));
+        assert_eq!(
+            federation_entity_id(
+                client_metadata.entity_id.as_deref(),
+                &client_metadata.connection_url.parse().unwrap()
+            )
+            .as_str(),
+            credential_issuer
+        );
+    }
+
+    #[test]
+    fn without_an_entity_id_the_federation_is_looked_up_at_the_connection_url() {
+        let connection_url: url::Url = "https://verifier.example".parse().unwrap();
+
+        assert_eq!(federation_entity_id(None, &connection_url), connection_url);
+        assert_eq!(federation_entity_id(Some("not a url"), &connection_url), connection_url);
     }
 
     #[tokio::test]

@@ -454,6 +454,7 @@ pub async fn load_ferris_profile() -> Result<AppState, AppError> {
             ecosystems_check: None,
             domain_validation: None,
             last_shared_credentials: HashMap::new(),
+            entity_id: None,
         },
         Connection {
             id: "424313e61e35ca4eeca44aac85dc4764c32d7cf9def83ba15f428c308bf1d181".to_string(),
@@ -472,6 +473,7 @@ pub async fn load_ferris_profile() -> Result<AppState, AppError> {
             }),
             domain_validation: Some(impierce_domain_validation),
             last_shared_credentials: HashMap::new(),
+            entity_id: None,
         },
         Connection {
             id: "e36236d8d7117ed6c6a5d4e99167a2ee1ccb455e75d5b71cee50b08adcf11ba1".to_string(),
@@ -486,6 +488,7 @@ pub async fn load_ferris_profile() -> Result<AppState, AppError> {
             ecosystems_check: None,
             domain_validation: None,
             last_shared_credentials: HashMap::new(),
+            entity_id: None,
         },
         Connection {
             id: "a81a51b8ad26bdd333abd791a112bf0e0823d559cadc580218a240238a86c292".to_string(),
@@ -500,6 +503,7 @@ pub async fn load_ferris_profile() -> Result<AppState, AppError> {
             ecosystems_check: None,
             domain_validation: None,
             last_shared_credentials: HashMap::new(),
+            entity_id: None,
         },
         Connection {
             id: ROAD_AUTHORITY_CONNECTION_ID.to_string(),
@@ -518,6 +522,7 @@ pub async fn load_ferris_profile() -> Result<AppState, AppError> {
             }),
             domain_validation: None,
             last_shared_credentials: HashMap::new(),
+            entity_id: None,
         },
     ]);
 
