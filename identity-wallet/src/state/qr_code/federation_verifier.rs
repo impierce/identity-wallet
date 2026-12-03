@@ -9,7 +9,7 @@
 
 use crate::{
     error::AppError,
-    http_client::{plain_http_allowed, PublicDestinationHttpClient},
+    http_client::{plain_http_allowed, EntityResolutionHttpClient},
 };
 use jsonwebtoken::jwk::{Jwk, JwkSet};
 use log::{info, warn};
@@ -106,15 +106,14 @@ async fn resolve_entity(entity_id: &str, host: &str) -> Result<FederationVerifie
             ))
         })?;
     for failure in &discovery.failures {
-        warn!(
-            "Skipped a Trust Chain of {host} at {}: {}",
-            failure.entity_id, failure.error
-        );
+        let superior = failure.entity_id.as_url().host_str().unwrap_or_default();
+        warn!("Skipped a Trust Chain of {host} at {superior}: it could not be resolved");
     }
 
     let configuration = match leaf_configuration(&discovery.chains, host)? {
         Some(configuration) => configuration,
         // Without a Trust Chain no superior vouches for the Verifier, so none restricts it, and no ecosystem is shown.
+        // The Entity Configuration is the response discovery read, which the client keeps.
         None => {
             federation_client
                 .resolve_entity_configuration(&entity)

@@ -167,6 +167,7 @@ const NON_PUBLIC_ADDRESS: &str = "URL resolves to a non-public address";
 const REDIRECT_WITHOUT_LOCATION: &str = "redirect without a usable location";
 const REDIRECT_TO_UNPARSEABLE_LOCATION: &str = "redirect to an unparseable location";
 const TOO_MANY_REDIRECTS: &str = "too many redirects";
+const REDIRECT_TO_ANOTHER_ORIGIN: &str = "redirect to another origin";
 const HOST_NOT_RESOLVED: &str = "URL host could not be resolved";
 
 /// Whether [`fetch_public_destination`] failed because it refuses to request the URL, which it keeps refusing, rather
@@ -181,6 +182,7 @@ pub fn is_refused_destination(err: &AppError) -> bool {
             REDIRECT_WITHOUT_LOCATION,
             REDIRECT_TO_UNPARSEABLE_LOCATION,
             TOO_MANY_REDIRECTS,
+            REDIRECT_TO_ANOTHER_ORIGIN,
         ]
         .contains(reason)
     )
@@ -188,8 +190,13 @@ pub fn is_refused_destination(err: &AppError) -> bool {
 
 /// Requests a remote-supplied `url`, following redirects by hand so each hop passes
 /// [`assert_public_destination`] first. `reqwest`'s redirect policy is synchronous and cannot resolve a host.
-pub async fn fetch_public_destination(mut url: Url) -> Result<reqwest::Response, AppError> {
+pub async fn fetch_public_destination(url: Url) -> Result<reqwest::Response, AppError> {
+    fetch_public_destination_following(url, false).await
+}
+
+async fn fetch_public_destination_following(mut url: Url, within_origin: bool) -> Result<reqwest::Response, AppError> {
     let client = get_public_destination_http_client().await?;
+    let origin = url.origin();
 
     for _ in 0..=MAX_REDIRECTS {
         assert_public_destination(&url).await?;
@@ -208,6 +215,9 @@ pub async fn fetch_public_destination(mut url: Url) -> Result<reqwest::Response,
         url = url
             .join(location)
             .map_err(|_| AppError::DownloadAborted(REDIRECT_TO_UNPARSEABLE_LOCATION))?;
+        if within_origin && url.origin() != origin {
+            return Err(AppError::DownloadAborted(REDIRECT_TO_ANOTHER_ORIGIN));
+        }
     }
 
     Err(AppError::DownloadAborted(TOO_MANY_REDIRECTS))
@@ -286,7 +296,41 @@ pub struct PublicDestinationHttpClient;
 #[async_trait]
 impl HttpClient for PublicDestinationHttpClient {
     async fn fetch_text(&self, url: Url) -> FederationResult<String> {
-        let response = fetch_public_destination(url.clone()).await.map_err(|err| match err {
+        fetch_federation_text(url, false).await
+    }
+}
+
+/// An `openid-federation` HTTP client for resolving one entity, as [`PublicDestinationHttpClient`], but refusing a
+/// redirect to another origin, so an Entity Configuration is the one its Entity Identifier's origin serves. It answers
+/// a URL it has fetched with the same response, so every step of one resolution reads the same documents.
+#[derive(Default)]
+pub struct EntityResolutionHttpClient {
+    responses: std::sync::Mutex<std::collections::HashMap<Url, String>>,
+}
+
+#[async_trait]
+impl HttpClient for EntityResolutionHttpClient {
+    async fn fetch_text(&self, url: Url) -> FederationResult<String> {
+        if let Some(response) = self
+            .responses
+            .lock()
+            .ok()
+            .and_then(|responses| responses.get(&url).cloned())
+        {
+            return Ok(response);
+        }
+        let response = fetch_federation_text(url.clone(), true).await?;
+        if let Ok(mut responses) = self.responses.lock() {
+            responses.entry(url).or_insert_with(|| response.clone());
+        }
+        Ok(response)
+    }
+}
+
+async fn fetch_federation_text(url: Url, within_origin: bool) -> FederationResult<String> {
+    let response = fetch_public_destination_following(url.clone(), within_origin)
+        .await
+        .map_err(|err| match err {
             AppError::DownloadFailed(err) => FederationError::Http(err),
             AppError::DownloadAborted(reason) => {
                 FederationError::EntityResolution(format!("Refused to fetch {url}: {reason}"))
@@ -294,15 +338,14 @@ impl HttpClient for PublicDestinationHttpClient {
             err => FederationError::EntityResolution(format!("Failed to fetch {url}: {err}")),
         })?;
 
-        if !response.status().is_success() {
-            return Err(FederationError::EntityResolution(format!(
-                "Failed to fetch response from {url}: HTTP {}",
-                response.status()
-            )));
-        }
-
-        response.text().await.map_err(FederationError::from)
+    if !response.status().is_success() {
+        return Err(FederationError::EntityResolution(format!(
+            "Failed to fetch response from {url}: HTTP {}",
+            response.status()
+        )));
     }
+
+    response.text().await.map_err(FederationError::from)
 }
 
 /// The largest response [`IdentityKitHttpClient`] reads, as identity-kit's own client does: far above any DID
@@ -776,6 +819,59 @@ mod tests {
         let url = Url::parse(&format!("{}/loop", server.uri())).unwrap();
 
         assert!(PublicDestinationHttpClient.fetch_text(url).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn entity_resolution_http_client_refuses_a_redirect_to_another_origin() {
+        let server = MockServer::start().await;
+        let other = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/moved"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/entity-configuration", other.uri()).as_str()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/entity-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("entity-configuration"))
+            .mount(&other)
+            .await;
+        let url = Url::parse(&format!("{}/moved", server.uri())).unwrap();
+
+        let error = EntityResolutionHttpClient::default()
+            .fetch_text(url.clone())
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains(REDIRECT_TO_ANOTHER_ORIGIN), "{error}");
+        assert_eq!(
+            PublicDestinationHttpClient.fetch_text(url).await.unwrap(),
+            "entity-configuration"
+        );
+    }
+
+    #[tokio::test]
+    async fn entity_resolution_http_client_follows_a_redirect_within_the_origin_and_fetches_a_url_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/moved"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/entity-configuration"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/entity-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("entity-configuration"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = EntityResolutionHttpClient::default();
+        let url = Url::parse(&format!("{}/moved", server.uri())).unwrap();
+
+        assert_eq!(client.fetch_text(url.clone()).await.unwrap(), "entity-configuration");
+        assert_eq!(client.fetch_text(url).await.unwrap(), "entity-configuration");
     }
 
     #[tokio::test]
