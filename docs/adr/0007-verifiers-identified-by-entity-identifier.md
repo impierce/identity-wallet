@@ -29,17 +29,19 @@ UniMe resolves Trust Chains to any Trust Anchor and shows them as ecosystems; it
 1. **Identity.** A Verifier whose Client Identifier has the `openid_federation:` prefix is identified by its Entity
    Identifier. It has to be an `https` URL with a host and no query, fragment or userinfo (plain `http` where a debug
    build allows it). Its Entity Configuration is fetched at the Entity Identifier with `/.well-known/openid-federation`
-   appended, and verified with its own keys. The `https` fetch binds it to the host, as `did:web` is bound to its host.
-   Its Trust Chains are discovered once, within 5 seconds: the Entity Configuration they start with is the one whose
-   metadata is used, they are checked for policies, and they are the ecosystems shown. Without a Trust Chain, the
-   Entity Configuration is fetched on its own, and no ecosystem is shown.
+   appended, and verified with its own keys. The `https` fetch binds it to the host, as `did:web` is bound to its host:
+   a redirect to another origin is refused. Its Trust Chains are discovered once, within 5 seconds, and every document
+   is fetched once: the Entity Configuration they start with is the one whose metadata is used, they are checked for
+   policies, and they are the ecosystems shown. Without a Trust Chain, the Entity Configuration discovery fetched is
+   used, and no ecosystem is shown.
 2. **Metadata.** The Verifier's metadata is the `openid_credential_verifier` metadata of its Entity Configuration. It
    replaces the request's `client_metadata`, which is ignored; `client_metadata_uri` is dropped. A Verifier without that
    metadata, or without a `jwks` in it (`jwks_uri` and `signed_jwks_uri` are not supported), is refused.
 3. **Policies.** Metadata policies and constraints are not applied. A Verifier is refused when a Subordinate Statement
    in one of its Trust Chains carries a `metadata_policy` or `metadata` for `openid_credential_verifier` or
-   `federation_entity`, or `constraints`, so UniMe never uses metadata a superior restricts. Trust Chains that do not
-   resolve are not trusted: they are neither looked at nor shown.
+   `federation_entity`, or `constraints`. The check covers the Trust Chains that resolve: one that does not resolve is
+   not trusted, neither looked at nor shown, and a restriction in it is not seen. A Verifier none of whose Trust Chains
+   resolves is accepted on its Entity Configuration alone, like a Verifier without superiors.
 4. **Request Object.** The request must carry a Request Object, signed with a key of the metadata's `jwks`
    (`siopv2::Provider::validate_request_with_keys`). Its `kid` is not resolved as a DID URL. A request without a
    Request Object, signed with another key, or naming another client is refused. A request without a Request Object is
@@ -62,6 +64,7 @@ Verifiers following DIIP v5, Appendix B can request presentations from UniMe.
 The persisted state needs no migration: `did` is read as before, and only connections without a DID leave it out. The
 `Connection` binding's `did` becomes optional; the connection details show the Entity Identifier where there is no DID.
 
-A Verifier whose superiors restrict its metadata by policy is refused until policies are applied. Trust is not limited
+A Verifier whose resolved Trust Chains restrict its metadata is refused until policies are applied; a restriction in a
+Trust Chain that does not resolve goes unseen, and no ecosystem is shown for that chain. Trust is not limited
 to Trust Anchors UniMe knows: like a `did:web`, a Verifier is identified by the host it publishes its Entity
 Configuration at, and its ecosystems tell the user who vouches for it.
