@@ -437,7 +437,7 @@ const de_DE = {
     DETAILS: {
       TITLE: 'Verbindungsdetails',
       DID: 'DID',
-      ENTITY_ID: 'Entity Identifier',
+      ENTITY_ID: 'Entitätskennung',
       VIEW_ON_EXPLORER: 'Im Explorer anzeigen',
     },
   },
