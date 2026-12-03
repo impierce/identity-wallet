@@ -1015,6 +1015,7 @@ mod issuance_tests {
                         connection_url: server.uri(),
                         redirect_uri: Some(server.uri()),
                         client_id: client_id.map(|did| did.parse().unwrap()),
+                        entity_id: None,
                     },
                     domain_validation: Some((ValidationStatus::Unknown, DateUtils::new_date_string())),
                     linked_verifiable_presentations: None,

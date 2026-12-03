@@ -207,6 +207,7 @@ mod tests {
                 connection_url: "issuer.example".to_string(),
                 logo_uri: None,
                 client_id: client_id.map(|did| did.parse().unwrap()),
+                entity_id: None,
             },
             domain_validation: None,
             linked_verifiable_presentations: None,

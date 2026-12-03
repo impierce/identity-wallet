@@ -64,10 +64,16 @@ impl Connections {
             connection.domain_validation = pending_connection_data.domain_validation.clone();
             connection.linked_verifiable_presentations =
                 pending_connection_data.linked_verifiable_presentations.clone();
-            connection.update_ecosystems(
-                pending_connection_data.ecosystems.clone(),
-                pending_connection_data.ecosystems_check.clone(),
-            );
+            // A verifier with the same DID knows no Entity Identifier, and its ecosystems were looked up at its URL: the
+            // issuer's Entity Identifier is kept, with the ecosystems found at it.
+            let keeps_entity_id = client_metadata.entity_id.is_none() && connection.entity_id.is_some();
+            if !keeps_entity_id {
+                connection.entity_id = client_metadata.entity_id.clone();
+                connection.update_ecosystems(
+                    pending_connection_data.ecosystems.clone(),
+                    pending_connection_data.ecosystems_check.clone(),
+                );
+            }
             connection.update_last_interaction_time();
             index
         } else {
@@ -82,6 +88,7 @@ impl Connections {
             ));
             let index = self.0.len() - 1;
             self.0[index].ecosystems_check = pending_connection_data.ecosystems_check.clone();
+            self.0[index].entity_id = client_metadata.entity_id.clone();
             index
         };
 
@@ -120,6 +127,11 @@ pub struct Connection {
     #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ecosystems_check: Option<EcosystemsCheck>,
+    /// The OpenID Federation Entity Identifier `ecosystems` are resolved from (`ClientMetadata::entity_id`). Absent
+    /// for verifiers, and for issuers stored before it was recorded: `url` is used instead.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
     #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain_validation: Option<(ValidationStatus, String)>, // The String represents the last_validated timestamp
@@ -155,6 +167,7 @@ impl Connection {
             linked_verifiable_presentations,
             ecosystems,
             ecosystems_check: None,
+            entity_id: None,
             domain_validation,
             last_shared_credentials: HashMap::new(),
         }
@@ -255,12 +268,38 @@ mod tests {
                 connection_url: url.to_string(),
                 redirect_uri: None,
                 client_id: Some(did),
+                entity_id: None,
             },
             domain_validation: None,
             linked_verifiable_presentations: None,
             ecosystems: None,
             ecosystems_check: None,
         }
+    }
+
+    #[test]
+    fn an_issuer_entity_id_is_kept_when_the_same_did_verifies() {
+        let mut connections = Connections::new();
+        let did = Did::from_str("did:example:123").unwrap();
+        let mut issuer = pending_connection_data("https://agent.example", "Issuer", did.clone());
+        issuer.client_metadata.entity_id = Some("https://agent.example/tenants/a".to_string());
+        issuer.ecosystems = Some(vec![]);
+
+        connections.update_last_interaction_or_insert_new(&issuer).unwrap();
+        assert_eq!(
+            connections.0[0].entity_id.as_deref(),
+            Some("https://agent.example/tenants/a")
+        );
+
+        // As a verifier, the same DID comes with no Entity Identifier, and ecosystems looked up at its URL.
+        connections
+            .update_last_interaction_or_insert_new(&pending_connection_data("https://agent.example", "Issuer", did))
+            .unwrap();
+        assert_eq!(
+            connections.0[0].entity_id.as_deref(),
+            Some("https://agent.example/tenants/a")
+        );
+        assert_eq!(connections.0[0].ecosystems, Some(vec![]));
     }
 
     #[test]
