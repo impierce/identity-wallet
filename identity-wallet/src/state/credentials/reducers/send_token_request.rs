@@ -398,7 +398,13 @@ async fn redeem_code_for_credentials(state: AppState, action: Action) -> Result<
         }
 
         // Create or update the connection. It is part of the returned state only, so it is dropped with it on an error.
-        let previously_connected = state.connections.contains(&connection_did);
+        let previously_connected = state
+            .connections
+            .position(
+                &connection_did,
+                pending_connection_data.client_metadata.entity_id.as_deref(),
+            )
+            .is_some();
         let mut connections = state.connections;
         let mut history = state.history;
         let connection = connections.update_last_interaction_or_insert_new(&pending_connection_data)?;
@@ -1140,6 +1146,105 @@ mod issuance_tests {
         assert_eq!(state.connections.0.len(), 1);
         assert_eq!(state.connections.0[0].did, issuer.did);
         assert_eq!(stored_credentials(&managers).await, 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn tenants_signing_with_one_did_get_a_connection_each() {
+        let issuer = TestIssuer::new().await;
+        let server = mount_issuer(&issuer.sd_jwt(&issuer.did, &issuer.kid).await).await;
+        let managers = test_managers().await;
+        let tenant = |state: AppState, entity_id: &str| {
+            let mut state = accepted_offer(state, managers.clone(), &server, Some(&issuer.did));
+            let pending = state.core_utils.pending_connection_data.as_mut().unwrap();
+            pending.client_metadata.entity_id = Some(format!("{}/{entity_id}", server.uri()));
+            state
+        };
+        let credentials_of = |state: &AppState, connection_id: &str| {
+            state
+                .credentials
+                .iter()
+                .filter(|credential| credential.connection_id.as_deref() == Some(connection_id))
+                .count()
+        };
+        let connections_added = |state: &AppState| {
+            state
+                .history
+                .iter()
+                .filter(|event| event.event_type == EventType::ConnectionAdded)
+                .map(|event| event.connection_id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let state = send_token_request(tenant(AppState::default(), "tenant-a"), code_received())
+            .await
+            .unwrap();
+        let state = send_token_request(tenant(state, "tenant-b"), code_received())
+            .await
+            .unwrap();
+
+        assert_eq!(state.connections.0.len(), 2);
+        let (a, b) = (&state.connections.0[0], &state.connections.0[1]);
+        assert_eq!(
+            (a.did.as_str(), b.did.as_str()),
+            (issuer.did.as_str(), issuer.did.as_str())
+        );
+        assert_ne!(a.id, b.id);
+        assert_eq!(connections_added(&state), vec![a.id.clone(), b.id.clone()]);
+        assert_eq!((credentials_of(&state, &a.id), credentials_of(&state, &b.id)), (1, 1));
+
+        // Tenant A again: its connection, no new one.
+        let (a_id, b_id, added) = (a.id.clone(), b.id.clone(), connections_added(&state).len());
+        let state = send_token_request(tenant(state, "tenant-a"), code_received())
+            .await
+            .unwrap();
+        assert_eq!(state.connections.0.len(), 2);
+        assert_eq!(connections_added(&state).len(), added);
+        assert_eq!((credentials_of(&state, &a_id), credentials_of(&state, &b_id)), (2, 1));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_tenant_takes_over_the_connection_stored_without_entity_id() {
+        let issuer = TestIssuer::new().await;
+        let server = mount_issuer(&issuer.sd_jwt(&issuer.did, &issuer.kid).await).await;
+        let managers = test_managers().await;
+
+        // Stored before the Entity Identifier was recorded.
+        let state = send_token_request(
+            accepted_offer(AppState::default(), managers.clone(), &server, Some(&issuer.did)),
+            code_received(),
+        )
+        .await
+        .unwrap();
+        let stored = state.connections.0[0].clone();
+        assert_eq!(stored.entity_id, None);
+
+        let mut state = accepted_offer(state, managers.clone(), &server, Some(&issuer.did));
+        let entity_id = format!("{}/tenant-a", server.uri());
+        state
+            .core_utils
+            .pending_connection_data
+            .as_mut()
+            .unwrap()
+            .client_metadata
+            .entity_id = Some(entity_id.clone());
+        let state = send_token_request(state, code_received()).await.unwrap();
+
+        assert_eq!(state.connections.0.len(), 1);
+        assert_eq!(state.connections.0[0].id, stored.id);
+        assert_eq!(state.connections.0[0].entity_id, Some(entity_id));
+        let added = state
+            .history
+            .iter()
+            .filter(|event| event.event_type == EventType::ConnectionAdded)
+            .count();
+        assert_eq!(added, 1);
+        assert!(state
+            .credentials
+            .iter()
+            .all(|credential| credential.connection_id.as_deref() == Some(stored.id.as_str())));
+        assert_eq!(state.credentials.len(), 2);
     }
 
     /// A credential's signature is verified only with a key listed under `verificationMethod`, as every other signature

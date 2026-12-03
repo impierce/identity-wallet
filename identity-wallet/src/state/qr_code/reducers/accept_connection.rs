@@ -64,12 +64,10 @@ pub async fn accept_connection(state: AppState, action: Action) -> Result<AppSta
         // `None` for an OID4VCI issuer that publishes no DID document: its identity stays unverified until the
         // credential it issues is verified (ADR 0005).
         let did = client_metadata.client_id.as_ref().map(ToString::to_string);
-        let connection_data = state
-            .connections
-            .0
-            .iter()
-            // TODO: currently we only match against the DID, but if any display info changes with what we stored we plan to notify the user of the diffs.
-            .find(|conn| Some(&conn.did) == did.as_ref())
+        // TODO: if any display info changes with what we stored we plan to notify the user of the diffs.
+        let connection_data = did
+            .as_deref()
+            .and_then(|did| state.connections.find(did, client_metadata.entity_id.as_deref()))
             .map(|connection| {
                 let interactions = state
                     .history

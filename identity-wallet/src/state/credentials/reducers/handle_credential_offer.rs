@@ -289,9 +289,7 @@ pub async fn handle_credential_offer(state: AppState, action: Action) -> Result<
                             let client_id = pending.client_metadata.client_id.as_ref()?.to_string();
                             state
                                 .connections
-                                .0
-                                .iter()
-                                .find(|connection| connection.did == client_id)
+                                .find(&client_id, pending.client_metadata.entity_id.as_deref())
                         });
                         let requested_credentials = with_last_shared(
                             match_credential_queries(dcql_query, &verifiable_credentials),
