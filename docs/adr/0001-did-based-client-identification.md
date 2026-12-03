@@ -6,6 +6,8 @@ Accepted. Amended by [ADR 0005](0005-unverified-oid4vci-issuers.md): an OID4VCI 
 `/.well-known/did.json` is accepted as unverified and bound to the DID that signs its credential.
 Amended by [ADR 0006](0006-issuers-sharing-a-did.md): an issuer's connection is identified by its DID and its Entity
 Identifier.
+Amended by [ADR 0007](0007-verifiers-identified-by-entity-identifier.md): a Verifier with the `openid_federation:`
+Client Identifier Prefix is identified by its Entity Identifier, without DID.
 
 ## Context
 

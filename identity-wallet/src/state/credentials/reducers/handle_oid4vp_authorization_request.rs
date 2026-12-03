@@ -335,11 +335,7 @@ pub async fn update_history_and_connections(
     history: &mut Vec<HistoryEvent>,
 ) -> Result<(), AppError> {
     let client_metadata = &pending_connection_data.client_metadata;
-    let previously_connected = client_metadata.client_id.as_ref().is_some_and(|client_id| {
-        connections
-            .position(client_id.as_str(), client_metadata.entity_id.as_deref())
-            .is_some()
-    });
+    let previously_connected = connections.position_of(client_metadata).is_some();
     let connection = connections.update_last_interaction_or_insert_new(pending_connection_data)?;
     connection.last_shared_credentials.extend(last_shared);
 
@@ -719,6 +715,44 @@ mod tests {
                 "iat": 1_700_000_000,
                 "exp": 1_700_000_600
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn sharing_with_a_federation_verifier_records_a_connection_without_did() {
+        let pending_connection_data = PendingConnectionData {
+            client_metadata: crate::state::user_prompt::ClientMetadata {
+                client_name: "Federated Verifier".to_string(),
+                logo_uri: None,
+                connection_url: "https://verifier.example".to_string(),
+                redirect_uri: Some("https://verifier.example/response".to_string()),
+                client_id: None,
+                entity_id: Some("https://verifier.example".to_string()),
+                identified_by_entity_id: true,
+            },
+            domain_validation: None,
+            linked_verifiable_presentations: None,
+            ecosystems: None,
+            ecosystems_check: None,
+        };
+        let (mut connections, mut history) = (Connections::new(), Vec::new());
+
+        for _ in 0..2 {
+            update_history_and_connections(vec![], vec![], &pending_connection_data, &mut connections, &mut history)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(connections.0.len(), 1);
+        assert_eq!(connections.0[0].did, None);
+        let event_types: Vec<_> = history.iter().map(|event| event.event_type.clone()).collect();
+        assert_eq!(
+            event_types,
+            vec![
+                EventType::ConnectionAdded,
+                EventType::CredentialsShared,
+                EventType::CredentialsShared
+            ]
         );
     }
 }

@@ -55,10 +55,7 @@ pub async fn read_oid4vp_authorization_request(state: AppState, action: Action) 
 
         if let Some(pending_connection_data) = &pending_connection_data {
             let client_metadata = pending_connection_data.client_metadata.clone();
-            let client_id = client_metadata.client_id.as_ref().map(ToString::to_string);
-            let connection = client_id
-                .as_deref()
-                .and_then(|did| state.connections.find(did, client_metadata.entity_id.as_deref()));
+            let connection = state.connections.find_of(&client_metadata);
             let requested_credentials = with_last_shared(requested_credentials, connection);
             if let Err(error) = ensure_shareable(&requested_credentials) {
                 // The Verifier learns that nothing will come (`access_denied`) rather than waiting for an answer.
