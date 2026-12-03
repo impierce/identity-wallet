@@ -4,7 +4,8 @@
 //! The Verifier's metadata is the `openid_credential_verifier` metadata of its Entity Configuration, which is fetched
 //! at the Entity Identifier and verified with its own keys. Its Request Object has to be signed with a key of that
 //! metadata's `jwks`, and the request's own `client_metadata` is ignored. Metadata policies of superiors are not
-//! applied: a Verifier whose Trust Chain carries one for its metadata is refused, so no policy is skipped.
+//! applied: a Verifier whose Trust Chains carry one, or constraints, is refused. The Trust Chains checked are the
+//! ones shown as its ecosystems, and carry the Entity Configuration its metadata is read from.
 
 use crate::{
     error::AppError,
@@ -17,7 +18,7 @@ use openid_federation::{
     extract_claims_unverified, EntityConfiguration, EntityId, FederationClient, SubordinateStatement, TrustChain,
 };
 use serde_json::{Map, Value};
-use std::str::FromStr as _;
+use std::{str::FromStr as _, time::Duration};
 
 /// The Client Identifier Prefix of a Verifier identified by its Entity Identifier.
 pub(crate) const PREFIX: &str = "openid_federation:";
@@ -38,52 +39,100 @@ pub(crate) struct FederationVerifier {
     /// when showing information about the Verifier" (DIIP v5, Appendix B).
     pub display_name: Option<String>,
     pub logo_uri: Option<String>,
+    /// The Trust Chains resolved with the Entity Configuration, checked for restrictions: the ecosystems shown.
+    pub trust_chains: Vec<TrustChain>,
+    /// Whether discovery skipped a Trust Chain it could not resolve.
+    pub trust_chains_lost: bool,
 }
 
 /// The Client Identifier of `request`, an authorization request as scanned, when it has the `openid_federation:`
-/// prefix. Read before the request is validated, to know whose keys validate it.
+/// prefix and a Request Object, by value or by reference. Read before the request is validated, to know whose keys
+/// validate it. A request without a Request Object is refused without resolving anything (`validate_request`).
 pub(crate) fn federation_client_id(request: &str) -> Option<String> {
     let client_id = AuthorizationRequest::<ByValue>::from_str(request)
         .map(|request| request.body.client_id)
         .or_else(|_| AuthorizationRequest::<ByReference>::from_str(request).map(|request| request.body.client_id))
-        .or_else(|_| {
-            request
-                .parse::<AuthorizationRequest<Object>>()
-                .map(|request| request.body.client_id)
-        })
         .ok()?;
     client_id.starts_with(PREFIX).then_some(client_id)
 }
 
+/// How long resolving a Verifier, its Entity Configuration and its Trust Chains, may take. The request is read and
+/// the prompt prepared within the time limit of the action too.
+const RESOLUTION_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Resolves the Verifier `client_id` names (with the `openid_federation:` prefix): its Entity Configuration, fetched
-/// at the Entity Identifier and verified with its own keys, and the `openid_credential_verifier` metadata in it.
+/// at the Entity Identifier and verified with its own keys, the `openid_credential_verifier` metadata in it, and its
+/// Trust Chains.
 pub(crate) async fn resolve(client_id: &str) -> Result<FederationVerifier, AppError> {
     let entity_id = client_id
         .strip_prefix(PREFIX)
         .ok_or_else(|| untrusted("The Client Identifier has no `openid_federation:` prefix"))?;
     let url =
         url::Url::parse(entity_id).map_err(|_| untrusted("The Entity Identifier of the Verifier is not a URL"))?;
-    // "Entity Identifiers [...] MUST use the https scheme" (OpenID Federation 1.0, Section 1.2); a local test Verifier
-    // may use `http` where plain `http` is allowed.
+    // "Entity Identifiers [...] MUST use the https scheme and contain a host component [...]. They MUST NOT contain a
+    // query or fragment component" (OpenID Federation 1.0, Section 1.2); a local test Verifier may use `http` where
+    // plain `http` is allowed.
     let allowed_scheme = url.scheme() == "https" || (url.scheme() == "http" && plain_http_allowed());
-    if !allowed_scheme || url.host().is_none() || url.fragment().is_some() {
+    let has_userinfo = !url.username().is_empty() || url.password().is_some();
+    if !allowed_scheme || url.host().is_none() || url.query().is_some() || url.fragment().is_some() || has_userinfo {
         return Err(untrusted(
-            "The Entity Identifier of the Verifier is no https URL with a host",
+            "The Entity Identifier of the Verifier is no https URL with a host, without query or fragment",
         ));
     }
     let host = url.host_str().unwrap_or_default().to_string();
 
+    tokio::time::timeout(RESOLUTION_TIMEOUT, resolve_entity(entity_id, &host))
+        .await
+        .unwrap_or_else(|_| {
+            Err(untrusted(&format!(
+                "Resolving the Entity Configuration of {host} took longer than {RESOLUTION_TIMEOUT:?}"
+            )))
+        })
+}
+
+async fn resolve_entity(entity_id: &str, host: &str) -> Result<FederationVerifier, AppError> {
     let federation_client = FederationClient::with_http_client(PublicDestinationHttpClient);
     let entity =
         EntityId::parse(entity_id).map_err(|_| untrusted("The Entity Identifier of the Verifier is not a URL"))?;
-    let (_, configuration) = federation_client
-        .resolve_entity_configuration(&entity)
+
+    // One discovery: its Trust Chains are both checked for policies and shown as ecosystems, and they carry the Entity
+    // Configuration whose metadata is used. Separate fetches could each be answered differently.
+    let discovery = federation_client
+        .discover_all_trust_chains_with_failures(&entity)
         .await
         .map_err(|error| {
             untrusted(&format!(
                 "The Entity Configuration of {host} could not be verified: {error}"
             ))
         })?;
+    for failure in &discovery.failures {
+        warn!(
+            "Skipped a Trust Chain of {host} at {}: {}",
+            failure.entity_id, failure.error
+        );
+    }
+
+    let configuration = match leaf_configuration(&discovery.chains, host)? {
+        Some(configuration) => configuration,
+        // Without a Trust Chain no superior vouches for the Verifier, so none restricts it, and no ecosystem is shown.
+        None => {
+            federation_client
+                .resolve_entity_configuration(&entity)
+                .await
+                .map_err(|error| {
+                    untrusted(&format!(
+                        "The Entity Configuration of {host} could not be verified: {error}"
+                    ))
+                })?
+                .1
+        }
+    };
+
+    if discovery.chains.iter().any(restricts_verifier) {
+        return Err(AppError::UnsupportedError(format!(
+            "A superior of {host} restricts its metadata by a policy or constraints, which is not supported"
+        )));
+    }
 
     let metadata = verifier_metadata(&configuration).ok_or_else(|| {
         untrusted(&format!(
@@ -96,8 +145,6 @@ pub(crate) async fn resolve(client_id: &str) -> Result<FederationVerifier, AppEr
         ))
     })?;
 
-    ensure_no_policies(&federation_client, &entity, &host).await?;
-
     let federation_entity = configuration
         .metadata
         .as_ref()
@@ -109,13 +156,18 @@ pub(crate) async fn resolve(client_id: &str) -> Result<FederationVerifier, AppEr
         .and_then(|federation_entity| federation_entity.logo_uri.as_ref())
         .map(ToString::to_string);
 
-    info!("Resolved Verifier {host} from its Entity Configuration");
+    info!(
+        "Resolved Verifier {host} from its Entity Configuration, with {} Trust Chains",
+        discovery.chains.len()
+    );
     Ok(FederationVerifier {
         entity_id: entity_id.to_string(),
         metadata,
         jwks,
         display_name,
         logo_uri,
+        trust_chains: discovery.chains,
+        trust_chains_lost: !discovery.failures.is_empty(),
     })
 }
 
@@ -154,30 +206,33 @@ fn signing_keys(metadata: &Map<String, Value>) -> Option<JwkSet> {
     Some(JwkSet { keys })
 }
 
-/// Refuses a Verifier whose Trust Chains carry a metadata policy, or metadata, for `openid_credential_verifier` from a
-/// superior: UniMe does not apply them (OpenID Federation 1.0, Section 6.1), so the metadata it would use is not the
-/// final metadata. Chains that cannot be resolved are not trusted, and so not looked at.
-async fn ensure_no_policies(
-    federation_client: &FederationClient,
-    entity: &EntityId,
-    host: &str,
-) -> Result<(), AppError> {
-    let chains = match federation_client.discover_all_trust_chains_with_failures(entity).await {
-        Ok(discovery) => discovery.chains,
-        Err(error) => {
-            warn!("No Trust Chains of {host} resolved: {error}");
-            return Ok(());
-        }
+/// The Verifier's Entity Configuration, as verified in its Trust Chains, which all start with the same one.
+fn leaf_configuration(chains: &[TrustChain], host: &str) -> Result<Option<EntityConfiguration>, AppError> {
+    let Some(first) = chains.first() else {
+        return Ok(None);
     };
-    if chains.iter().any(restricts_verifier_metadata) {
-        return Err(AppError::UnsupportedError(format!(
-            "A superior of {host} sets a metadata policy for its Verifier metadata, which is not supported"
+    if chains.iter().any(|chain| chain.chain.first() != first.chain.first()) {
+        return Err(untrusted(&format!(
+            "The Trust Chains of {host} start with different Entity Configurations"
         )));
     }
-    Ok(())
+    first
+        .leaf_entity_id_and_configuration()
+        .map(|(_, configuration)| Some(configuration))
+        .map_err(|error| {
+            untrusted(&format!(
+                "The Entity Configuration of {host} could not be read: {error}"
+            ))
+        })
 }
 
-fn restricts_verifier_metadata(chain: &TrustChain) -> bool {
+/// Whether a superior in `chain` restricts what UniMe reads from the Verifier: a metadata policy or metadata for
+/// `openid_credential_verifier` or `federation_entity`, or constraints. UniMe applies none of them (OpenID Federation
+/// 1.0, Sections 6.1 and 6.2), so the metadata it would use might not be the final metadata.
+fn restricts_verifier(chain: &TrustChain) -> bool {
+    const RESTRICTED: [&str; 2] = [VERIFIER_ENTITY_TYPE, "federation_entity"];
+    // The chain is the Verifier's Entity Configuration, the Subordinate Statements, and the Trust Anchor's Entity
+    // Configuration.
     let mut subordinate_statements = chain.chain.iter().skip(1).take(chain.chain.len().saturating_sub(2));
     subordinate_statements.any(|jwt| {
         let Ok(statement) = extract_claims_unverified::<SubordinateStatement>(jwt) else {
@@ -187,11 +242,10 @@ fn restricts_verifier_metadata(chain: &TrustChain) -> bool {
         let policy = statement
             .metadata_policy
             .as_ref()
-            .is_some_and(|policy| policy.contains_key(VERIFIER_ENTITY_TYPE));
-        let metadata = statement
-            .metadata
-            .as_ref()
-            .is_some_and(|metadata| metadata.extensions.contains_key(VERIFIER_ENTITY_TYPE));
-        policy || metadata
+            .is_some_and(|policy| RESTRICTED.iter().any(|entity_type| policy.contains_key(*entity_type)));
+        let metadata = statement.metadata.as_ref().is_some_and(|metadata| {
+            metadata.federation_entity.is_some() || metadata.extensions.contains_key(VERIFIER_ENTITY_TYPE)
+        });
+        policy || metadata || statement.constraints.is_some()
     })
 }

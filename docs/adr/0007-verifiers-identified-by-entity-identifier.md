@@ -27,26 +27,33 @@ UniMe resolves Trust Chains to any Trust Anchor and shows them as ecosystems; it
 ## Decision
 
 1. **Identity.** A Verifier whose Client Identifier has the `openid_federation:` prefix is identified by its Entity
-   Identifier. It has to be an `https` URL with a host (plain `http` where a debug build allows it). Its Entity
-   Configuration is fetched at the Entity Identifier with `/.well-known/openid-federation` appended, and verified with its
-   own keys. The `https` fetch binds it to the host, as `did:web` is bound to its host.
+   Identifier. It has to be an `https` URL with a host and no query, fragment or userinfo (plain `http` where a debug
+   build allows it). Its Entity Configuration is fetched at the Entity Identifier with `/.well-known/openid-federation`
+   appended, and verified with its own keys. The `https` fetch binds it to the host, as `did:web` is bound to its host.
+   Its Trust Chains are discovered once, within 5 seconds: the Entity Configuration they start with is the one whose
+   metadata is used, they are checked for policies, and they are the ecosystems shown. Without a Trust Chain, the
+   Entity Configuration is fetched on its own, and no ecosystem is shown.
 2. **Metadata.** The Verifier's metadata is the `openid_credential_verifier` metadata of its Entity Configuration. It
    replaces the request's `client_metadata`, which is ignored; `client_metadata_uri` is dropped. A Verifier without that
    metadata, or without a `jwks` in it (`jwks_uri` and `signed_jwks_uri` are not supported), is refused.
-3. **Policies.** Metadata policies are not applied. A Verifier is refused when a Subordinate Statement in one of its
-   resolved Trust Chains carries a `metadata_policy` or `metadata` for `openid_credential_verifier`, so UniMe never uses
-   metadata a superior restricts. Trust Chains that do not resolve are not trusted, and not looked at.
+3. **Policies.** Metadata policies and constraints are not applied. A Verifier is refused when a Subordinate Statement
+   in one of its Trust Chains carries a `metadata_policy` or `metadata` for `openid_credential_verifier` or
+   `federation_entity`, or `constraints`, so UniMe never uses metadata a superior restricts. Trust Chains that do not
+   resolve are not trusted: they are neither looked at nor shown.
 4. **Request Object.** The request must carry a Request Object, signed with a key of the metadata's `jwks`
    (`siopv2::Provider::validate_request_with_keys`). Its `kid` is not resolved as a DID URL. A request without a
-   Request Object, signed with another key, or naming another client is refused. Without the keys of a Trust Chain, an
-   `openid_federation:` Client Identifier is refused (`validate_request`).
+   Request Object, signed with another key, or naming another client is refused. A request without a Request Object is
+   refused before anything is resolved: `validate_request`, which has no keys of an Entity Configuration, refuses an
+   `openid_federation:` Client Identifier.
 5. **Display.** The name shown is the `display_name` of the `federation_entity` metadata (DIIP v5, Appendix B), else the
-   connection URL; the logo is its `logo_uri`. The domain is validated when the response goes to the Entity
-   Identifier's host, and unknown otherwise.
+   Entity Identifier; the logo is its `logo_uri`. The domain is validated when the Entity Identifier is an origin, with
+   no path, and the response goes to that origin; otherwise it is unknown. An Entity Identifier under a path, as for a
+   tenant of a shared host, does not stand for the domain. The prompt shows no "identity not verified" warning for such
+   a Verifier (`ClientMetadata.identified_by_entity_id`).
 6. **Connection.** The connection has no DID (`Connection.did` is optional) and is keyed by its Entity Identifier
    alone (`ClientMetadata::identified_by_entity_id`). A new one's id is the hash of its name, URL, no DID and its Entity
    Identifier. Ecosystems are resolved at the Entity Identifier, as for issuers.
-7. SIOPv2 requests with the `openid_federation:` prefix are refused.
+7. Only OpenID4VP requests are accepted with the `openid_federation:` prefix; SIOPv2 requests with it are refused.
 
 ## Consequences
 

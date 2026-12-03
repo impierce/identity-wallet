@@ -94,8 +94,7 @@ pub struct ClientMetadata {
     pub entity_id: Option<String>,
     /// The counterparty is a verifier identified by its Entity Identifier (`entity_id`), authenticated through OpenID
     /// Federation, and has no DID (`openid_federation:` Client Identifier Prefix, ADR 0007).
-    #[ts(skip)]
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub identified_by_entity_id: bool,
 }
 
@@ -183,7 +182,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&prompt).unwrap(),
-            r#"{"type":"accept-connection","client_metadata":{"client_name":"Test Client","logo_uri":null,"connection_url":"https://example.com","redirect_uri":"https://example.com","client_id":"did:example:123"},"domain_validation":{"status":"Unknown","url":"https://example.com/"}}"#
+            r#"{"type":"accept-connection","client_metadata":{"client_name":"Test Client","logo_uri":null,"connection_url":"https://example.com","redirect_uri":"https://example.com","client_id":"did:example:123","identified_by_entity_id":false},"domain_validation":{"status":"Unknown","url":"https://example.com/"}}"#
         );
     }
 
