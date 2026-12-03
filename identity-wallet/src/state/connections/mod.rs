@@ -64,13 +64,15 @@ impl Connections {
             connection.domain_validation = pending_connection_data.domain_validation.clone();
             connection.linked_verifiable_presentations =
                 pending_connection_data.linked_verifiable_presentations.clone();
-            connection.update_ecosystems(
-                pending_connection_data.ecosystems.clone(),
-                pending_connection_data.ecosystems_check.clone(),
-            );
-            // A verifier with the same DID knows no Entity Identifier: the issuer's is kept.
-            if let Some(entity_id) = &client_metadata.entity_id {
-                connection.entity_id = Some(entity_id.clone());
+            // A verifier with the same DID knows no Entity Identifier, and its ecosystems were looked up at its URL: the
+            // issuer's Entity Identifier is kept, with the ecosystems found at it.
+            let keeps_entity_id = client_metadata.entity_id.is_none() && connection.entity_id.is_some();
+            if !keeps_entity_id {
+                connection.entity_id = client_metadata.entity_id.clone();
+                connection.update_ecosystems(
+                    pending_connection_data.ecosystems.clone(),
+                    pending_connection_data.ecosystems_check.clone(),
+                );
             }
             connection.update_last_interaction_time();
             index
@@ -281,6 +283,7 @@ mod tests {
         let did = Did::from_str("did:example:123").unwrap();
         let mut issuer = pending_connection_data("https://agent.example", "Issuer", did.clone());
         issuer.client_metadata.entity_id = Some("https://agent.example/tenants/a".to_string());
+        issuer.ecosystems = Some(vec![]);
 
         connections.update_last_interaction_or_insert_new(&issuer).unwrap();
         assert_eq!(
@@ -288,7 +291,7 @@ mod tests {
             Some("https://agent.example/tenants/a")
         );
 
-        // As a verifier, the same DID comes with no Entity Identifier.
+        // As a verifier, the same DID comes with no Entity Identifier, and ecosystems looked up at its URL.
         connections
             .update_last_interaction_or_insert_new(&pending_connection_data("https://agent.example", "Issuer", did))
             .unwrap();
@@ -296,6 +299,7 @@ mod tests {
             connections.0[0].entity_id.as_deref(),
             Some("https://agent.example/tenants/a")
         );
+        assert_eq!(connections.0[0].ecosystems, Some(vec![]));
     }
 
     #[test]
