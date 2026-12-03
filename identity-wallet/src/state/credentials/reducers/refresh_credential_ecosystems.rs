@@ -30,7 +30,11 @@ pub async fn refresh_credential_ecosystems(state: AppState, action: Action) -> R
     };
 
     // Resolved in `prepare` when dispatched from the frontend, or here when reduced directly.
-    let ResolvedEcosystems { connection_id, result } = match refresh_credential_ecosystems.resolved {
+    let ResolvedEcosystems {
+        connection_id,
+        target,
+        result,
+    } = match refresh_credential_ecosystems.resolved {
         Some(resolved) => resolved,
         None => {
             let Some((connection_id, url)) = issuer_connection(&state, &refresh_credential_ecosystems.credential_id)
@@ -40,6 +44,7 @@ pub async fn refresh_credential_ecosystems(state: AppState, action: Action) -> R
             ResolvedEcosystems {
                 connection_id,
                 result: resolve_issuer_ecosystems(&url).await,
+                target: url,
             }
         }
     };
@@ -53,6 +58,14 @@ pub async fn refresh_credential_ecosystems(state: AppState, action: Action) -> R
         info!("Connection `{connection_id}` was deleted while its ecosystems were resolved");
         return Ok(state);
     };
+    // An offer accepted meanwhile can have changed where the connection's ecosystems are resolved: they are its now.
+    let current_target = url::Url::parse(&connection.url)
+        .ok()
+        .map(|url| federation_entity_id(connection.entity_id.as_deref(), &url));
+    if current_target.as_ref() != Some(&target) {
+        info!("Connection `{connection_id}` changed its Entity Identifier while its ecosystems were resolved");
+        return Ok(state);
+    }
 
     let (ecosystems, ecosystems_check) = EcosystemsCheck::outcome(result);
     connection.update_ecosystems(ecosystems, Some(ecosystems_check));
@@ -223,6 +236,26 @@ mod tests {
         let connection = &state.connections.0[0];
         assert_eq!(connection.ecosystems, Some(vec![ecosystem("Ecosystem One")]));
         assert!(!connection.ecosystems_check.as_ref().unwrap().resolved);
+    }
+
+    #[tokio::test]
+    async fn a_result_for_another_entity_id_is_not_applied() {
+        // Resolved at the host, then an offer set the tenant's Entity Identifier before the result was applied.
+        let mut state = state("https://agent.example", Some(CONNECTION_ID));
+        state.connections.0[0].entity_id = Some("https://agent.example/tenants/a".to_string());
+        let stale = Arc::new(RefreshCredentialEcosystems {
+            credential_id: CREDENTIAL_ID.to_string(),
+            resolved: Some(ResolvedEcosystems {
+                connection_id: CONNECTION_ID.to_string(),
+                target: "https://agent.example".parse().unwrap(),
+                result: Ok(vec![]),
+            }),
+        });
+
+        let refreshed = refresh_credential_ecosystems(state.clone(), stale).await.unwrap();
+
+        assert_eq!(refreshed.connections.0[0].ecosystems, state.connections.0[0].ecosystems);
+        assert_eq!(refreshed.connections.0[0].ecosystems_check, None);
     }
 
     #[tokio::test]
