@@ -323,9 +323,7 @@ async fn get_siopv2_client_metadata(
     let redirect_uri = siopv2_authorization_request.body.uri.uri().clone();
     let connection_url = normalize_connection_url(&redirect_uri);
 
-    let client_id = strip_client_id_prefix(&siopv2_authorization_request.body.client_id);
-    let client_id = Did::parse(&client_id)
-        .map_err(|e| AppError::UntrustedError(format!("Failed to parse client_id as DID: {e}")))?;
+    let client_id = client_did(&siopv2_authorization_request.body.client_id)?;
 
     Ok(match &siopv2_authorization_request.body.extension.client_metadata {
         ClientMetadataResource::ClientMetadata {
@@ -362,8 +360,7 @@ pub(crate) async fn get_oid4vp_client_metadata(
 ) -> Result<ClientMetadata, AppError> {
     let redirect_uri = oid4vp_authorization_request.body.uri.uri().clone();
     let connection_url = normalize_connection_url(&redirect_uri);
-    let client_id = Did::parse(&strip_client_id_prefix(&oid4vp_authorization_request.body.client_id))
-        .map_err(|error| AppError::UntrustedError(format!("Failed to parse client_id as DID: {error}")))?;
+    let client_id = client_did(&oid4vp_authorization_request.body.client_id)?;
 
     Ok(match &oid4vp_authorization_request.body.extension.client_metadata {
         ClientMetadataResource::ClientMetadata {
@@ -470,13 +467,22 @@ pub(crate) fn federation_entity_id(entity_id: Option<&str>, fallback: &url::Url)
         .unwrap_or_else(|| fallback.clone())
 }
 
-fn strip_client_id_prefix(client_id: &str) -> String {
-    use oid4vp::authorization_request::ClientId;
-    use std::str::FromStr as _;
-
-    ClientId::from_str(client_id)
-        .map(|client_id| client_id.identifier().to_string())
-        .unwrap_or_else(|_| client_id.to_string())
+/// The DID a Verifier is identified by: its Client Identifier with the `decentralized_identifier:` prefix, or a bare
+/// DID (SIOPv2, and Verifiers predating the prefix). The Request Object is verified with a key of that DID.
+///
+/// Any other prefix is refused, also when a DID follows it: `x509_san_dns:`, `x509_hash:`, `verifier_attestation:`
+/// and `redirect_uri:` are authenticated by other means than a DID (OpenID4VP 1.0, Section 5.9.3), which UniMe does
+/// not support. Taking the DID after such a prefix would let anyone sign a request with a DID of their own and have it
+/// shown as the connection of the DID they name.
+fn client_did(client_id: &str) -> Result<Did, AppError> {
+    let did = client_id.strip_prefix("decentralized_identifier:").unwrap_or(client_id);
+    if !did.starts_with("did:") {
+        return Err(AppError::UntrustedError(
+            "The Client Identifier is no DID: only the `decentralized_identifier:` prefix and a bare DID are supported"
+                .to_string(),
+        ));
+    }
+    Did::parse(did).map_err(|error| AppError::UntrustedError(format!("Failed to parse client_id as DID: {error}")))
 }
 
 /// The prompt waits on these requests, so a long tail of slow trust anchors cannot stall it.
@@ -1346,6 +1352,72 @@ mod tests {
             .join("tmp")
             .join(format!("{}.png", hash(&logo_uri)));
         assert!(downloaded_logo.exists());
+    }
+
+    /// The DID of a verifier the user may already know, which another one names in its Client Identifier.
+    const KNOWN_VERIFIER_DID: &str = "did:key:z6Mkm9yeuZK7inXBNjnNH3vAs9uUjqfy3mfNoKBKsKBrv8Tb";
+
+    #[test]
+    fn a_verifier_is_identified_by_a_decentralized_identifier_or_a_bare_did() {
+        for client_id in [
+            format!("decentralized_identifier:{KNOWN_VERIFIER_DID}"),
+            KNOWN_VERIFIER_DID.to_string(),
+        ] {
+            assert_eq!(
+                client_did(&client_id).unwrap().to_string(),
+                KNOWN_VERIFIER_DID,
+                "{client_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_did_behind_another_client_identifier_prefix_is_refused() {
+        for prefix in [
+            "x509_san_dns",
+            "x509_hash",
+            "verifier_attestation",
+            "redirect_uri",
+            "openid_federation",
+            "pre-registered",
+        ] {
+            let client_id = format!("{prefix}:{KNOWN_VERIFIER_DID}");
+            assert!(
+                matches!(client_did(&client_id), Err(AppError::UntrustedError(_))),
+                "{client_id}"
+            );
+        }
+        assert!(matches!(
+            client_did("verifier.example.com"),
+            Err(AppError::UntrustedError(_))
+        ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_oid4vp_request_naming_a_did_behind_another_prefix_gets_no_connection_of_that_did() {
+        *ASSETS_DIR.lock().unwrap() = TempDir::new().unwrap().keep();
+
+        // Signed with a key of the attacker's own DID, naming the DID of another verifier behind `x509_san_dns:`.
+        let (attacker, _) = verifier().await;
+        let client_id = format!("x509_san_dns:{KNOWN_VERIFIER_DID}");
+        let request = oid4vp_request(
+            &client_id,
+            json!({
+                "client_name": CLIENT_NAME,
+                "vp_formats_supported": { "jwt_vc_json": { "alg_values": ["EdDSA"] } },
+                "subject_syntax_types_supported": ["did:key"],
+            }),
+        );
+        let state = test_state().await;
+
+        // Refused when the request is read, or when its client metadata is built; never mapped to `KNOWN_VERIFIER_DID`.
+        if let Ok(parsed) = parse_qr_code(&state, signed(attacker, &client_id, request).await).await {
+            assert!(matches!(
+                get_client_metadata_init_active_flow(parsed).await,
+                Err(AppError::UntrustedError(_))
+            ));
+        }
     }
 
     // A single symmetric key shared by every entity in these tests; only used to make the JWTs verifiable, not to assert on trust.

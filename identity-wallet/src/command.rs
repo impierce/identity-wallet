@@ -384,6 +384,7 @@ mod tests {
                 connection_url: "https://verifier.example".to_string(),
                 redirect_uri: None,
                 client_id: None,
+                entity_id: None,
             },
             domain_validation: None,
             linked_verifiable_presentations: None,
