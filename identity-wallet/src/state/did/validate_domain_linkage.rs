@@ -561,7 +561,6 @@ mod tests {
 mod connection_domain_tests {
     use super::*;
 
-    use chrono::Utc;
     use identity_kit::domain_linkage::DomainLinkageCredentialBuilder;
     use jsonwebtoken::{Algorithm, EncodingKey, Header};
     use p256::pkcs8::{EncodePrivateKey as _, LineEnding};
@@ -629,8 +628,8 @@ mod connection_domain_tests {
             let claims = DomainLinkageCredentialBuilder::new(
                 self.document.id.clone(),
                 origin,
-                Utc::now(),
-                Utc::now() + chrono::Duration::hours(1),
+                identity_kit::vc::Timestamp::now(),
+                identity_kit::vc::Timestamp::now() + std::time::Duration::from_secs(60 * 60),
             )
             .unwrap()
             .jwt_claims();

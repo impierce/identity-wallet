@@ -362,7 +362,6 @@ fn check_status_list_token(token: &StatusListToken, now: i64) -> Result<(), AppE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{DateTime, Utc};
     use identity_kit::status_list::StatusList;
 
     const NOW: i64 = 1_800_000_000;
@@ -370,13 +369,13 @@ mod tests {
     fn token(iat: i64) -> StatusListToken {
         StatusListToken::new(
             "https://example.com/statuslists/1",
-            DateTime::<Utc>::from_timestamp(iat, 0).unwrap(),
+            identity_kit::vc::Timestamp::from_unix_seconds(iat).unwrap(),
             StatusList::new(1, 16).unwrap(),
         )
     }
 
-    fn at(timestamp: i64) -> DateTime<Utc> {
-        DateTime::<Utc>::from_timestamp(timestamp, 0).unwrap()
+    fn at(timestamp: i64) -> identity_kit::vc::Timestamp {
+        identity_kit::vc::Timestamp::from_unix_seconds(timestamp).unwrap()
     }
 
     #[test]

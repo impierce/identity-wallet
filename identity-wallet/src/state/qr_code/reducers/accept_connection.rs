@@ -869,9 +869,7 @@ mod tests {
     use oid4vci::credential_issuer::credential_issuer_metadata::CredentialIssuerMetadata;
     use oid4vci::credential_offer::CredentialConfigurationIds;
     use oid4vci::Wallet;
-    use openid_federation::{
-        expires_in, EntityConfiguration, FederationEntityMetadata, Jwk, JwkSet, SubordinateStatement,
-    };
+    use openid_federation::{EntityConfiguration, FederationEntityMetadata, Jwk, JwkSet, SubordinateStatement};
 
     use serde_json::json;
     use std::sync::Arc;
@@ -1442,6 +1440,7 @@ mod tests {
             x: None,
             y: None,
             k: Some("dGVzdF9zZWNyZXRfa2V5".to_string()), // base64 encoded "test_secret_key"
+            additional: Default::default(),
         }
     }
 
@@ -1449,7 +1448,7 @@ mod tests {
         let mut header = Header::new(Algorithm::HS256);
         header.typ = Some("entity-statement+jwt".to_string());
         header.kid = Some("test-key-1".to_string());
-        encode(&header, claims, &EncodingKey::from_secret(b"test_secret_key")).unwrap()
+        encode(&header, claims, &EncodingKey::from_secret(b"test_secret_key").unwrap()).unwrap()
     }
 
     /// Mounts a self-signed OpenID Federation Entity Configuration for `entity_id` on its own mock server.
@@ -1483,7 +1482,7 @@ mod tests {
         let mut config = EntityConfiguration::new(
             EntityId::from(entity_id.clone()),
             jwks,
-            expires_in(chrono::Duration::hours(1)),
+            (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
             chrono::Utc::now().timestamp(),
         );
         if !authority_hints.is_empty() {
@@ -1519,7 +1518,7 @@ mod tests {
         let statement = SubordinateStatement::new(
             EntityId::from(trust_anchor_id.clone()),
             EntityId::from(subject_entity_id.clone()),
-            expires_in(chrono::Duration::hours(1)),
+            (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
             chrono::Utc::now().timestamp(),
             jwks,
         );
@@ -1927,7 +1926,7 @@ mod tests {
         let claims = EntityConfiguration::new(
             EntityId::from(entity_id.clone()),
             JwkSet::new(),
-            expires_in(chrono::Duration::hours(1)),
+            (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
             chrono::Utc::now().timestamp(),
         );
         Mock::given(method("GET"))
