@@ -441,6 +441,7 @@ const es_ES = {
     DETAILS: {
       TITLE: 'Detalles de conexión',
       DID: 'DID',
+      ENTITY_ID: 'Identificador de entidad',
       VIEW_ON_EXPLORER: 'Ver en el explorador',
     },
   },

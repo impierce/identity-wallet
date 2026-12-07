@@ -5,6 +5,8 @@
 Accepted. Amends [ADR 0001](0001-did-based-client-identification.md) and
 [ADR 0005](0005-unverified-oid4vci-issuers.md): an issuer's connection is identified by its DID and its Entity
 Identifier, not by its DID alone.
+Amended by [ADR 0007](0007-verifiers-identified-by-entity-identifier.md): a Verifier with the `openid_federation:`
+Client Identifier Prefix is keyed by its Entity Identifier alone.
 
 ## Context
 

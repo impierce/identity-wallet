@@ -208,6 +208,7 @@ mod tests {
                 logo_uri: None,
                 client_id: client_id.map(|did| did.parse().unwrap()),
                 entity_id: None,
+                identified_by_entity_id: false,
             },
             domain_validation: None,
             linked_verifiable_presentations: None,

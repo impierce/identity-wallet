@@ -1254,6 +1254,10 @@ type RootTranslation = {
 			 */
 			DID: string
 			/**
+			 * E​n​t​i​t​y​ ​I​d​e​n​t​i​f​i​e​r
+			 */
+			ENTITY_ID: string
+			/**
 			 * V​i​e​w​ ​o​n​ ​e​x​p​l​o​r​e​r
 			 */
 			VIEW_ON_EXPLORER: string
@@ -3510,6 +3514,10 @@ export type TranslationFunctions = {
 			 * DID
 			 */
 			DID: () => LocalizedString
+			/**
+			 * Entity Identifier
+			 */
+			ENTITY_ID: () => LocalizedString
 			/**
 			 * View on explorer
 			 */

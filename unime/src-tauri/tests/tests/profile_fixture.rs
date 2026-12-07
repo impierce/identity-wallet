@@ -142,7 +142,7 @@ async fn test_profile_v0_18_0_unlocks() {
         .connections
         .0
         .iter()
-        .map(|connection| (connection.name.as_str(), connection.did.as_str()))
+        .map(|connection| (connection.name.as_str(), connection.did.as_deref().unwrap_or_default()))
         .collect();
     connections.sort();
     assert_eq!(

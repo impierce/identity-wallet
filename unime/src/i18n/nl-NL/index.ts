@@ -440,6 +440,7 @@ const nl_NL = {
     DETAILS: {
       TITLE: 'Verbindingsdetails',
       DID: 'DID',
+      ENTITY_ID: 'Entiteits-ID',
       VIEW_ON_EXPLORER: 'Bekijk in explorer',
     },
   },

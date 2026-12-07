@@ -247,6 +247,7 @@ mod tests {
                 redirect_uri: None,
                 client_id: Some("did:example:123".parse().unwrap()),
                 entity_id: None,
+                identified_by_entity_id: false,
             },
             connection_data: None,
             domain_validation: Box::new(ValidationResult {

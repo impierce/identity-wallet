@@ -108,8 +108,9 @@
     </div>
 
     <div class="w-full space-y-3">
-      <!-- An OID4VCI issuer without a DID document: no DID yet, bound to the DID that signs its credential (ADR 0005) -->
-      {#if client_metadata.client_id === null}
+      <!-- An OID4VCI issuer without a DID document: no DID yet, bound to the DID that signs its credential (ADR 0005).
+           A verifier identified by its Entity Identifier has no DID either, but is authenticated by it (ADR 0007). -->
+      {#if client_metadata.client_id === null && !client_metadata.identified_by_entity_id}
         <div
           class="flex w-full items-center rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-600 dark:bg-dark"
         >

@@ -1022,6 +1022,7 @@ mod issuance_tests {
                         redirect_uri: Some(server.uri()),
                         client_id: client_id.map(|did| did.parse().unwrap()),
                         entity_id: None,
+                        identified_by_entity_id: false,
                     },
                     domain_validation: Some((ValidationStatus::Unknown, DateUtils::new_date_string())),
                     linked_verifiable_presentations: None,
@@ -1062,7 +1063,7 @@ mod issuance_tests {
 
         assert_eq!(state.connections.0.len(), 1);
         let connection = state.connections.0[0].clone();
-        assert_eq!(connection.did, issuer.did);
+        assert_eq!(connection.did.as_deref(), Some(issuer.did.as_str()));
         assert_eq!(state.credentials.len(), 1);
         assert_eq!(state.credentials[0].connection_id.as_ref(), Some(&connection.id));
         assert_eq!(stored_credentials(&managers).await, 1);
@@ -1144,7 +1145,7 @@ mod issuance_tests {
         let state = send_token_request(state, code_received()).await.unwrap();
 
         assert_eq!(state.connections.0.len(), 1);
-        assert_eq!(state.connections.0[0].did, issuer.did);
+        assert_eq!(state.connections.0[0].did.as_deref(), Some(issuer.did.as_str()));
         assert_eq!(stored_credentials(&managers).await, 1);
     }
 
@@ -1186,8 +1187,8 @@ mod issuance_tests {
         assert_eq!(state.connections.0.len(), 2);
         let (a, b) = (&state.connections.0[0], &state.connections.0[1]);
         assert_eq!(
-            (a.did.as_str(), b.did.as_str()),
-            (issuer.did.as_str(), issuer.did.as_str())
+            (a.did.as_deref(), b.did.as_deref()),
+            (Some(issuer.did.as_str()), Some(issuer.did.as_str()))
         );
         assert_ne!(a.id, b.id);
         assert_eq!(connections_added(&state), vec![a.id.clone(), b.id.clone()]);
@@ -1284,7 +1285,7 @@ mod issuance_tests {
 
             if listed {
                 let state = result.unwrap();
-                assert_eq!(state.connections.0[0].did, did);
+                assert_eq!(state.connections.0[0].did.as_deref(), Some(did.as_str()));
                 assert_eq!(stored_credentials(&managers).await, 1);
             } else {
                 // The key is in the document, embedded, so only the scope of the lookup refuses it.
