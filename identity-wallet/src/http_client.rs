@@ -285,7 +285,7 @@ pub struct PublicDestinationHttpClient;
 
 #[async_trait]
 impl HttpClient for PublicDestinationHttpClient {
-    async fn fetch_text(&self, url: Url) -> FederationResult<String> {
+    async fn get(&self, url: Url) -> FederationResult<openid_federation::HttpResponse> {
         let response = fetch_public_destination(url.clone()).await.map_err(|err| match err {
             AppError::DownloadFailed(err) => FederationError::Http(err),
             AppError::DownloadAborted(reason) => {
@@ -294,14 +294,25 @@ impl HttpClient for PublicDestinationHttpClient {
             err => FederationError::EntityResolution(format!("Failed to fetch {url}: {err}")),
         })?;
 
-        if !response.status().is_success() {
-            return Err(FederationError::EntityResolution(format!(
-                "Failed to fetch response from {url}: HTTP {}",
-                response.status()
-            )));
-        }
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        // `FederationClient` turns a status other than 2xx into an error and reads the federation error response from
+        // the body, so an unreadable error body is left empty rather than failing the request.
+        let body = if status.is_success() {
+            response.text().await?
+        } else {
+            response.text().await.unwrap_or_default()
+        };
 
-        response.text().await.map_err(FederationError::from)
+        Ok(openid_federation::HttpResponse::new(
+            status.as_u16(),
+            content_type,
+            body,
+        ))
     }
 }
 
@@ -759,7 +770,7 @@ mod tests {
         let url = Url::parse(&format!("{}/moved", server.uri())).unwrap();
 
         assert_eq!(
-            PublicDestinationHttpClient.fetch_text(url).await.unwrap(),
+            PublicDestinationHttpClient.get(url).await.unwrap().body,
             "entity-configuration"
         );
     }
@@ -775,7 +786,7 @@ mod tests {
 
         let url = Url::parse(&format!("{}/loop", server.uri())).unwrap();
 
-        assert!(PublicDestinationHttpClient.fetch_text(url).await.is_err());
+        assert!(PublicDestinationHttpClient.get(url).await.is_err());
     }
 
     #[tokio::test]
@@ -815,7 +826,7 @@ mod tests {
     #[tokio::test]
     async fn public_destination_http_client_rejects_non_http_schemes() {
         let url = Url::parse("file:///etc/passwd").unwrap();
-        assert!(PublicDestinationHttpClient.fetch_text(url).await.is_err());
+        assert!(PublicDestinationHttpClient.get(url).await.is_err());
     }
 
     #[tokio::test]

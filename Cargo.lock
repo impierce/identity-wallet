@@ -3536,7 +3536,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
  "indexmap 2.14.2",
- "jsonwebtoken 12.0.0",
+ "jsonwebtoken",
  "k256 0.14.0",
  "miniz_oxide 0.9.1",
  "p256 0.14.0",
@@ -3572,7 +3572,7 @@ dependencies = [
  "iota_stronghold",
  "itertools",
  "jsonschema",
- "jsonwebtoken 12.0.0",
+ "jsonwebtoken",
  "lazy_static",
  "log",
  "oid4vc-core",
@@ -4066,24 +4066,6 @@ dependencies = [
 
 [[package]]
 name = "jsonwebtoken"
-version = "11.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e75fe14a82d81e5f5af639997db37d8b96045938a7ac6ab18cdbe1c7467e05e1"
-dependencies = [
- "aws-lc-rs",
- "base64 0.22.1",
- "getrandom 0.2.17",
- "js-sys",
- "pem 3.0.6",
- "serde",
- "serde_json",
- "signature 2.2.0",
- "simple_asn1",
- "zeroize",
-]
-
-[[package]]
-name = "jsonwebtoken"
 version = "12.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f347a975eb5fa8f5c4eadce6c1152c11c326cf32cf839fb64ff12d5cb8f4ce8b"
@@ -4092,7 +4074,7 @@ dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
  "js-sys",
- "pem 4.0.0",
+ "pem",
  "serde",
  "serde_json",
  "signature 3.0.0",
@@ -5159,7 +5141,7 @@ dependencies = [
  "http 1.5.0",
  "identity-kit",
  "is_empty",
- "jsonwebtoken 12.0.0",
+ "jsonwebtoken",
  "nutype",
  "rand 0.10.4",
  "reqwest 0.13.5",
@@ -5187,7 +5169,7 @@ dependencies = [
  "futures",
  "getset",
  "identity-kit",
- "jsonwebtoken 12.0.0",
+ "jsonwebtoken",
  "oid4vc-core",
  "oid4vci",
  "reqwest 0.13.5",
@@ -5212,7 +5194,7 @@ dependencies = [
  "chrono",
  "getset",
  "http 1.5.0",
- "jsonwebtoken 12.0.0",
+ "jsonwebtoken",
  "nutype",
  "oid4vc-core",
  "pkce",
@@ -5240,7 +5222,7 @@ dependencies = [
  "getset",
  "identity-kit",
  "is_empty",
- "jsonwebtoken 12.0.0",
+ "jsonwebtoken",
  "monostate",
  "nutype",
  "oid4vc-core",
@@ -5285,18 +5267,18 @@ dependencies = [
 
 [[package]]
 name = "openid-federation"
-version = "0.3.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6694be64b67a14614a9046125b96859f6154c9ffee822914aa219dacfbfdf25"
+checksum = "a9978283ff760abc834660c2eab253a5ef9432591efa1143a8a9f897edfa1f6d"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
- "chrono",
- "jsonwebtoken 11.1.0",
+ "jsonwebtoken",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "url",
 ]
@@ -5458,16 +5440,6 @@ checksum = "f8ed6a7761f76e3b9f92dfb0a60a6a6477c61024b775147ff0973a02653abaf2"
 dependencies = [
  "digest 0.10.7",
  "hmac 0.12.1",
-]
-
-[[package]]
-name = "pem"
-version = "3.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
-dependencies = [
- "base64 0.22.1",
- "serde_core",
 ]
 
 [[package]]
@@ -7113,7 +7085,7 @@ dependencies = [
  "futures",
  "getset",
  "is_empty",
- "jsonwebtoken 12.0.0",
+ "jsonwebtoken",
  "monostate",
  "oid4vc-core",
  "reqwest 0.13.5",
@@ -8607,7 +8579,7 @@ dependencies = [
  "identity-kit",
  "identity-wallet",
  "jni 0.21.1",
- "jsonwebtoken 12.0.0",
+ "jsonwebtoken",
  "log",
  "oid4vci",
  "rand 0.8.8",
