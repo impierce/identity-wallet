@@ -277,6 +277,26 @@ async fn post_to_public_destination(
     }
 }
 
+/// The largest error response [`PublicDestinationHttpClient`] reads, as `openid-federation`'s own client does: room for
+/// a federation error response, not for an arbitrary error document.
+const MAX_ERROR_BODY_SIZE: usize = 64 * 1024;
+
+/// Reads the body of a response with a status other than 2xx, at most [`MAX_ERROR_BODY_SIZE`] bytes.
+///
+/// `FederationClient` turns the status into an error and reads the federation error response from the body. A longer
+/// body, or one that fails to read, yields an empty body, so the status is still reported; a truncated prefix is never
+/// returned, since it could still parse as an error response.
+async fn read_error_body(response: &mut reqwest::Response) -> String {
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if body.len() + chunk.len() <= MAX_ERROR_BODY_SIZE => body.extend_from_slice(&chunk),
+            Ok(Some(_)) | Err(_) => return String::new(),
+            Ok(None) => return String::from_utf8_lossy(&body).into_owned(),
+        }
+    }
+}
+
 /// An `openid-federation` HTTP client that only requests public destinations, see [`fetch_public_destination`].
 ///
 /// Entity identifiers, authority hints and federation endpoints all come from remote entity configurations, and the
@@ -286,7 +306,7 @@ pub struct PublicDestinationHttpClient;
 #[async_trait]
 impl HttpClient for PublicDestinationHttpClient {
     async fn get(&self, url: Url) -> FederationResult<openid_federation::HttpResponse> {
-        let response = fetch_public_destination(url.clone()).await.map_err(|err| match err {
+        let mut response = fetch_public_destination(url.clone()).await.map_err(|err| match err {
             AppError::DownloadFailed(err) => FederationError::Http(err),
             AppError::DownloadAborted(reason) => {
                 FederationError::EntityResolution(format!("Refused to fetch {url}: {reason}"))
@@ -300,12 +320,10 @@ impl HttpClient for PublicDestinationHttpClient {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
-        // `FederationClient` turns a status other than 2xx into an error and reads the federation error response from
-        // the body, so an unreadable error body is left empty rather than failing the request.
         let body = if status.is_success() {
             response.text().await?
         } else {
-            response.text().await.unwrap_or_default()
+            read_error_body(&mut response).await
         };
 
         Ok(openid_federation::HttpResponse::new(
@@ -773,6 +791,31 @@ mod tests {
             PublicDestinationHttpClient.get(url).await.unwrap().body,
             "entity-configuration"
         );
+    }
+
+    #[tokio::test]
+    async fn public_destination_http_client_reads_error_bodies_up_to_the_limit() {
+        let server = MockServer::start().await;
+        let error = r#"{"error":"temporarily_unavailable"}"#;
+        Mock::given(method("GET"))
+            .and(path("/small"))
+            .respond_with(ResponseTemplate::new(503).set_body_string(error))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/large"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("x".repeat(MAX_ERROR_BODY_SIZE + 1)))
+            .mount(&server)
+            .await;
+
+        let small = Url::parse(&format!("{}/small", server.uri())).unwrap();
+        let response = PublicDestinationHttpClient.get(small).await.unwrap();
+        assert_eq!((response.status, response.body.as_str()), (503, error));
+
+        // Too large: the status is kept, the body dropped rather than collected.
+        let large = Url::parse(&format!("{}/large", server.uri())).unwrap();
+        let response = PublicDestinationHttpClient.get(large).await.unwrap();
+        assert_eq!((response.status, response.body.as_str()), (503, ""));
     }
 
     #[tokio::test]
