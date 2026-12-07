@@ -236,6 +236,7 @@ pub async fn accept_connection(state: AppState, action: Action) -> Result<AppSta
             core_utils: CoreUtils {
                 active_flow: Some(active_flow),
                 pending_connection_data: Some(pending_connection_data),
+                flow_started_at: Some(std::time::Instant::now()),
                 ..state.core_utils
             },
             ..state
@@ -280,6 +281,13 @@ async fn parse_qr_code(state: &AppState, qr_code_scanned: String) -> Result<Pars
         .as_ref()
         .ok_or(MissingManagerError("identity"))?
         .provider_manager;
+
+    // UniMe knows a verifier by its DID or its Entity Identifier, and a request made under either has to be signed
+    // (OpenID4VP 1.0, Section 5.9.3). The client's name, its Response Endpoint and what it asks for are all taken from
+    // the request: one that is signed by nobody can have been written by anyone, in any verifier's name.
+    if is_unsigned_authorization_request(&qr_code_scanned) {
+        return Err(UntrustedError("The authorization request is not signed".to_string()));
+    }
 
     let generic_authorization_request = match &federation_verifier {
         Some(verifier) => {
@@ -348,6 +356,12 @@ async fn parse_qr_code(state: &AppState, qr_code_scanned: String) -> Result<Pars
     }
 }
 
+/// Whether `request` carries its parameters in the open, and not in a signed Request Object (`request` or
+/// `request_uri`). This is what `Provider::validate_request` tries first, and such a request is taken as it is.
+fn is_unsigned_authorization_request(request: &str) -> bool {
+    request.parse::<AuthorizationRequest<Object>>().is_ok()
+}
+
 /// This function retrieves the client metadata and initializes the active flow based on the parsed QR code.
 /// For SIOPv2 the next reducer will be `handle_siopv2_authorization_request`.
 /// For OID4VP the next reducer will be `read_oid4vp_authorization_request`.
@@ -392,9 +406,7 @@ async fn get_siopv2_client_metadata(
     let redirect_uri = siopv2_authorization_request.body.uri.uri().clone();
     let connection_url = normalize_connection_url(&redirect_uri);
 
-    let client_id = strip_client_id_prefix(&siopv2_authorization_request.body.client_id);
-    let client_id = Did::parse(&client_id)
-        .map_err(|e| AppError::UntrustedError(format!("Failed to parse client_id as DID: {e}")))?;
+    let client_id = client_did(&siopv2_authorization_request.body.client_id)?;
 
     Ok(match &siopv2_authorization_request.body.extension.client_metadata {
         ClientMetadataResource::ClientMetadata {
@@ -432,8 +444,7 @@ pub(crate) async fn get_oid4vp_client_metadata(
 ) -> Result<ClientMetadata, AppError> {
     let redirect_uri = oid4vp_authorization_request.body.uri.uri().clone();
     let connection_url = normalize_connection_url(&redirect_uri);
-    let client_id = Did::parse(&strip_client_id_prefix(&oid4vp_authorization_request.body.client_id))
-        .map_err(|error| AppError::UntrustedError(format!("Failed to parse client_id as DID: {error}")))?;
+    let client_id = client_did(&oid4vp_authorization_request.body.client_id)?;
 
     Ok(match &oid4vp_authorization_request.body.extension.client_metadata {
         ClientMetadataResource::ClientMetadata {
@@ -619,13 +630,22 @@ pub(crate) fn federation_entity_id(entity_id: Option<&str>, fallback: &url::Url)
         .unwrap_or_else(|| fallback.clone())
 }
 
-fn strip_client_id_prefix(client_id: &str) -> String {
-    use oid4vp::authorization_request::ClientId;
-    use std::str::FromStr as _;
-
-    ClientId::from_str(client_id)
-        .map(|client_id| client_id.identifier().to_string())
-        .unwrap_or_else(|_| client_id.to_string())
+/// The DID a Verifier is identified by: its Client Identifier with the `decentralized_identifier:` prefix, or a bare
+/// DID (SIOPv2, and Verifiers predating the prefix). The Request Object is verified with a key of that DID.
+///
+/// Any other prefix is refused, also when a DID follows it: `x509_san_dns:`, `x509_hash:`, `verifier_attestation:`
+/// and `redirect_uri:` are authenticated by other means than a DID (OpenID4VP 1.0, Section 5.9.3), which UniMe does
+/// not support. Taking the DID after such a prefix would let anyone sign a request with a DID of their own and have it
+/// shown as the connection of the DID they name.
+fn client_did(client_id: &str) -> Result<Did, AppError> {
+    let did = client_id.strip_prefix("decentralized_identifier:").unwrap_or(client_id);
+    if !did.starts_with("did:") {
+        return Err(AppError::UntrustedError(
+            "The Client Identifier is no DID: only the `decentralized_identifier:` prefix and a bare DID are supported"
+                .to_string(),
+        ));
+    }
+    Did::parse(did).map_err(|error| AppError::UntrustedError(format!("Failed to parse client_id as DID: {error}")))
 }
 
 /// The prompt waits on these requests, so a long tail of slow trust anchors cannot stall it.
@@ -1025,13 +1045,13 @@ mod tests {
     use crate::subject::subject;
 
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
-    use oid4vc_manager::ProviderManager;
+    use oid4vc_core::Subject as _;
+    use oid4vc_manager::methods::key_method::KeySubject;
+    use oid4vc_manager::{ProviderManager, RelyingPartyManager};
     use oid4vci::credential_issuer::credential_issuer_metadata::CredentialIssuerMetadata;
     use oid4vci::credential_offer::CredentialConfigurationIds;
     use oid4vci::Wallet;
-    use openid_federation::{
-        expires_in, EntityConfiguration, FederationEntityMetadata, Jwk, JwkSet, SubordinateStatement,
-    };
+    use openid_federation::{EntityConfiguration, FederationEntityMetadata, Jwk, JwkSet, SubordinateStatement};
 
     use serde_json::json;
     use std::sync::Arc;
@@ -1041,7 +1061,6 @@ mod tests {
 
     const ISSUER_NAME: &str = "University";
     const ISSUER_DID: &str = "did:web:example.com";
-    const CLIENT_DID: &str = "did:key:z6Mkm9yeuZK7inXBNjnNH3vAs9uUjqfy3mfNoKBKsKBrv8Tb";
     const CLIENT_NAME: &str = "Example Relying Party";
 
     async fn test_state() -> AppState {
@@ -1127,9 +1146,31 @@ mod tests {
         format!("{}/logo/client.png", mock_server.uri())
     }
 
-    fn siopv2_request(client_metadata: serde_json::Value) -> String {
+    /// A verifier with a `did:key` of its own, and that DID.
+    async fn verifier() -> (Arc<KeySubject>, String) {
+        let verifier = Arc::new(KeySubject::new().await.unwrap());
+        let did = verifier.identifier("did:key", Algorithm::EdDSA).await.unwrap();
+        (verifier, did)
+    }
+
+    /// `request` as a verifier under a DID sends it: in a Request Object signed with the key of its `client_id`.
+    async fn signed(verifier: Arc<KeySubject>, client_id: &str, request: String) -> String {
+        let request: AuthorizationRequest<Object> = request.parse().unwrap();
+        let request_object = RelyingPartyManager::new(verifier, "did:key", vec![Algorithm::EdDSA])
+            .unwrap()
+            .encode(&request)
+            .await
+            .unwrap();
         let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("client_id", CLIENT_DID)
+            .append_pair("client_id", client_id)
+            .append_pair("request", &request_object)
+            .finish();
+        format!("openid://?{query}")
+    }
+
+    fn siopv2_request(client_id: &str, client_metadata: serde_json::Value) -> String {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("client_id", client_id)
             .append_pair("client_metadata", &client_metadata.to_string())
             .append_pair("nonce", "nonce")
             .append_pair("redirect_uri", "https://example.com/")
@@ -1139,7 +1180,7 @@ mod tests {
         format!("openid://?{query}")
     }
 
-    fn oid4vp_request(client_metadata: serde_json::Value) -> String {
+    fn oid4vp_request(client_id: &str, client_metadata: serde_json::Value) -> String {
         let dcql_query = json!({
             "credentials": [{
                 "id": "CredentialQuery",
@@ -1149,7 +1190,7 @@ mod tests {
             }],
         });
         let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("client_id", CLIENT_DID)
+            .append_pair("client_id", client_id)
             .append_pair("client_metadata", &client_metadata.to_string())
             .append_pair("dcql_query", &dcql_query.to_string())
             .append_pair("nonce", "nonce")
@@ -1359,6 +1400,32 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn a_request_that_is_not_signed_is_refused() {
+        let state = test_state().await;
+        let (_, client_did) = verifier().await;
+        let client_metadata = json!({
+            "client_name": CLIENT_NAME,
+            "id_token_signed_response_alg": "EdDSA",
+            "vp_formats_supported": { "jwt_vc_json": { "alg_values": ["EdDSA"] } },
+            "subject_syntax_types_supported": ["did:key"],
+        });
+        let siopv2_request = siopv2_request(&client_did, client_metadata.clone());
+        let oid4vp_request = oid4vp_request(&client_did, client_metadata);
+        // The parameters in the open win over a Request Object next to them, so that is unsigned as well.
+        let with_a_request_uri = format!("{oid4vp_request}&request_uri=https%3A%2F%2Fexample.com%2Frequest");
+
+        for request in [siopv2_request, oid4vp_request, with_a_request_uri] {
+            let result = parse_qr_code(&state, request).await;
+
+            assert!(
+                matches!(&result, Err(UntrustedError(reason)) if reason.contains("not signed")),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn siopv2_request_initializes_the_siopv2_flow_and_downloads_the_client_logo() {
         *ASSETS_DIR.lock().unwrap() = TempDir::new().unwrap().keep();
 
@@ -1366,17 +1433,19 @@ mod tests {
         let logo_uri = mount_logo(&mock_server).await;
 
         let state = test_state().await;
-        let parsed = parse_qr_code(
-            &state,
-            siopv2_request(json!({
+        let (verifier, client_did) = verifier().await;
+        let request = siopv2_request(
+            &client_did,
+            json!({
                 "client_name": CLIENT_NAME,
                 "logo_uri": logo_uri,
                 "id_token_signed_response_alg": "EdDSA",
                 "subject_syntax_types_supported": ["did:key"],
-            })),
-        )
-        .await
-        .unwrap();
+            }),
+        );
+        let parsed = parse_qr_code(&state, signed(verifier, &client_did, request).await)
+            .await
+            .unwrap();
         assert!(matches!(parsed, ParsedQrCode::Siopv2(_)));
 
         let (client_metadata, active_flow) = get_client_metadata_init_active_flow(parsed).await.unwrap();
@@ -1385,7 +1454,7 @@ mod tests {
         assert_eq!(client_metadata.logo_uri.as_deref(), Some(logo_uri.as_str()));
         assert_eq!(client_metadata.connection_url, "https://example.com");
         assert_eq!(client_metadata.redirect_uri.as_deref(), Some("https://example.com/"));
-        assert_eq!(client_metadata.client_id.unwrap().to_string(), CLIENT_DID);
+        assert_eq!(client_metadata.client_id.unwrap().to_string(), client_did);
         assert!(matches!(active_flow, ActiveFlow::Siopv2 { .. }));
 
         let downloaded_logo = ASSETS_DIR
@@ -1400,15 +1469,17 @@ mod tests {
     #[serial_test::serial]
     async fn siopv2_request_without_client_name_falls_back_to_the_connection_url() {
         let state = test_state().await;
-        let parsed = parse_qr_code(
-            &state,
-            siopv2_request(json!({
+        let (verifier, client_did) = verifier().await;
+        let request = siopv2_request(
+            &client_did,
+            json!({
                 "id_token_signed_response_alg": "EdDSA",
                 "subject_syntax_types_supported": ["did:key"],
-            })),
-        )
-        .await
-        .unwrap();
+            }),
+        );
+        let parsed = parse_qr_code(&state, signed(verifier, &client_did, request).await)
+            .await
+            .unwrap();
 
         let (client_metadata, _) = get_client_metadata_init_active_flow(parsed).await.unwrap();
 
@@ -1425,17 +1496,19 @@ mod tests {
         let logo_uri = mount_logo(&mock_server).await;
 
         let state = test_state().await;
-        let parsed = parse_qr_code(
-            &state,
-            oid4vp_request(json!({
+        let (verifier, client_did) = verifier().await;
+        let request = oid4vp_request(
+            &client_did,
+            json!({
                 "client_name": CLIENT_NAME,
                 "logo_uri": logo_uri,
                 "vp_formats_supported": { "jwt_vc_json": { "alg_values": ["EdDSA"] } },
                 "subject_syntax_types_supported": ["did:key"],
-            })),
-        )
-        .await
-        .unwrap();
+            }),
+        );
+        let parsed = parse_qr_code(&state, signed(verifier, &client_did, request).await)
+            .await
+            .unwrap();
         assert!(matches!(parsed, ParsedQrCode::Oid4vp(_, None)));
 
         let (client_metadata, active_flow) = get_client_metadata_init_active_flow(parsed).await.unwrap();
@@ -1443,7 +1516,7 @@ mod tests {
         assert_eq!(client_metadata.client_name, CLIENT_NAME);
         assert_eq!(client_metadata.logo_uri.as_deref(), Some(logo_uri.as_str()));
         assert_eq!(client_metadata.connection_url, "https://example.com");
-        assert_eq!(client_metadata.client_id.unwrap().to_string(), CLIENT_DID);
+        assert_eq!(client_metadata.client_id.unwrap().to_string(), client_did);
         // OID4VP flows started from a QR-code are never part of an interactive OID4VCI authorization.
         assert!(matches!(
             active_flow,
@@ -1459,6 +1532,45 @@ mod tests {
             .join("tmp")
             .join(format!("{}.png", hash(&logo_uri)));
         assert!(downloaded_logo.exists());
+    }
+
+    /// The DID of a verifier the user may already know, which another one names in its Client Identifier.
+    const KNOWN_VERIFIER_DID: &str = "did:key:z6Mkm9yeuZK7inXBNjnNH3vAs9uUjqfy3mfNoKBKsKBrv8Tb";
+
+    #[test]
+    fn a_verifier_is_identified_by_a_decentralized_identifier_or_a_bare_did() {
+        for client_id in [
+            format!("decentralized_identifier:{KNOWN_VERIFIER_DID}"),
+            KNOWN_VERIFIER_DID.to_string(),
+        ] {
+            assert_eq!(
+                client_did(&client_id).unwrap().to_string(),
+                KNOWN_VERIFIER_DID,
+                "{client_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_did_behind_another_client_identifier_prefix_is_refused() {
+        for prefix in [
+            "x509_san_dns",
+            "x509_hash",
+            "verifier_attestation",
+            "redirect_uri",
+            "openid_federation",
+            "pre-registered",
+        ] {
+            let client_id = format!("{prefix}:{KNOWN_VERIFIER_DID}");
+            assert!(
+                matches!(client_did(&client_id), Err(AppError::UntrustedError(_))),
+                "{client_id}"
+            );
+        }
+        assert!(matches!(
+            client_did("verifier.example.com"),
+            Err(AppError::UntrustedError(_))
+        ));
     }
 
     /// The P-256 key a federation Verifier signs its Request Objects with in these tests, and its public JWK.
@@ -1497,7 +1609,7 @@ qSK+GzoHMODhZt6M0RjEMnJce0uhRANCAASIineSAAd6cZY73foUz6Diwd8hNQjx
         let mut config = EntityConfiguration::new(
             EntityId::from(entity_id.clone()),
             jwks,
-            expires_in(chrono::Duration::hours(1)),
+            (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
             chrono::Utc::now().timestamp(),
         );
         if !authority_hints.is_empty() {
@@ -1590,6 +1702,33 @@ qSK+GzoHMODhZt6M0RjEMnJce0uhRANCAASIineSAAd6cZY73foUz6Diwd8hNQjx
         )
         .await;
         (mock_server, entity_id)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_oid4vp_request_naming_a_did_behind_another_prefix_gets_no_connection_of_that_did() {
+        *ASSETS_DIR.lock().unwrap() = TempDir::new().unwrap().keep();
+
+        // Signed with a key of the attacker's own DID, naming the DID of another verifier behind `x509_san_dns:`.
+        let (attacker, _) = verifier().await;
+        let client_id = format!("x509_san_dns:{KNOWN_VERIFIER_DID}");
+        let request = oid4vp_request(
+            &client_id,
+            json!({
+                "client_name": CLIENT_NAME,
+                "vp_formats_supported": { "jwt_vc_json": { "alg_values": ["EdDSA"] } },
+                "subject_syntax_types_supported": ["did:key"],
+            }),
+        );
+        let state = test_state().await;
+
+        // Refused when the request is read, or when its client metadata is built; never mapped to `KNOWN_VERIFIER_DID`.
+        if let Ok(parsed) = parse_qr_code(&state, signed(attacker, &client_id, request).await).await {
+            assert!(matches!(
+                get_client_metadata_init_active_flow(parsed).await,
+                Err(AppError::UntrustedError(_))
+            ));
+        }
     }
 
     #[tokio::test]
@@ -1746,7 +1885,7 @@ qSK+GzoHMODhZt6M0RjEMnJce0uhRANCAASIineSAAd6cZY73foUz6Diwd8hNQjx
         let error = parse_qr_code(&test_state().await, format!("openid4vp://?{query}"))
             .await
             .unwrap_err();
-        assert!(matches!(error, InvalidQRCodeError(_)), "{error:?}");
+        assert!(matches!(error, UntrustedError(_)), "{error:?}");
         assert!(mock_server.received_requests().await.unwrap().is_empty());
     }
 
@@ -1910,7 +2049,7 @@ qSK+GzoHMODhZt6M0RjEMnJce0uhRANCAASIineSAAd6cZY73foUz6Diwd8hNQjx
         let statement = SubordinateStatement::new(
             EntityId::from(trust_anchor_id.clone()),
             EntityId::from(subject_entity_id.clone()),
-            expires_in(chrono::Duration::hours(1)),
+            (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
             chrono::Utc::now().timestamp(),
             jwks,
         );
@@ -1955,6 +2094,7 @@ qSK+GzoHMODhZt6M0RjEMnJce0uhRANCAASIineSAAd6cZY73foUz6Diwd8hNQjx
             x: None,
             y: None,
             k: Some("dGVzdF9zZWNyZXRfa2V5".to_string()), // base64 encoded "test_secret_key"
+            additional: Default::default(),
         }
     }
 
@@ -1962,7 +2102,7 @@ qSK+GzoHMODhZt6M0RjEMnJce0uhRANCAASIineSAAd6cZY73foUz6Diwd8hNQjx
         let mut header = Header::new(Algorithm::HS256);
         header.typ = Some("entity-statement+jwt".to_string());
         header.kid = Some("test-key-1".to_string());
-        encode(&header, claims, &EncodingKey::from_secret(b"test_secret_key")).unwrap()
+        encode(&header, claims, &EncodingKey::from_secret(b"test_secret_key").unwrap()).unwrap()
     }
 
     /// Mounts a self-signed OpenID Federation Entity Configuration for `entity_id` on its own mock server.
@@ -1996,7 +2136,7 @@ qSK+GzoHMODhZt6M0RjEMnJce0uhRANCAASIineSAAd6cZY73foUz6Diwd8hNQjx
         let mut config = EntityConfiguration::new(
             EntityId::from(entity_id.clone()),
             jwks,
-            expires_in(chrono::Duration::hours(1)),
+            (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
             chrono::Utc::now().timestamp(),
         );
         if !authority_hints.is_empty() {
@@ -2032,7 +2172,7 @@ qSK+GzoHMODhZt6M0RjEMnJce0uhRANCAASIineSAAd6cZY73foUz6Diwd8hNQjx
         let statement = SubordinateStatement::new(
             EntityId::from(trust_anchor_id.clone()),
             EntityId::from(subject_entity_id.clone()),
-            expires_in(chrono::Duration::hours(1)),
+            (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
             chrono::Utc::now().timestamp(),
             jwks,
         );
@@ -2440,7 +2580,7 @@ qSK+GzoHMODhZt6M0RjEMnJce0uhRANCAASIineSAAd6cZY73foUz6Diwd8hNQjx
         let claims = EntityConfiguration::new(
             EntityId::from(entity_id.clone()),
             JwkSet::new(),
-            expires_in(chrono::Duration::hours(1)),
+            (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
             chrono::Utc::now().timestamp(),
         );
         Mock::given(method("GET"))

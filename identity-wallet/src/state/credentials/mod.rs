@@ -395,7 +395,7 @@ pub fn valid_from(format: &CredentialFormats, verifiable_credential: &serde_json
 
 /// The JWT NumericDate `numeric_date` in RFC 3339, in UTC with a `Z`.
 fn rfc3339(numeric_date: i64) -> Option<String> {
-    JwtClaims::timestamp(numeric_date).map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    JwtClaims::timestamp(numeric_date).map(|date| date.to_string())
 }
 
 /// The SD-JWT `verifiable_credential`, which must carry the `typ` header `typ`.

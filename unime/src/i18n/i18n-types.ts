@@ -858,6 +858,14 @@ type RootTranslation = {
 			 * A​c​c​e​p​t​ ​c​r​e​d​e​n​t​i​a​l​s
 			 */
 			ACCEPT: string
+			/**
+			 * A​ ​c​o​d​e​ ​i​s​ ​r​e​q​u​i​r​e​d​ ​t​o​ ​a​c​c​e​p​t​ ​t​h​e​s​e​ ​c​r​e​d​e​n​t​i​a​l​s​.
+			 */
+			TX_CODE_REQUIRED: string
+			/**
+			 * E​n​t​e​r​ ​c​o​d​e
+			 */
+			TX_CODE_PLACEHOLDER: string
 		}
 		CONNECTION_REQUEST: {
 			/**
@@ -2054,6 +2062,17 @@ type RootTranslation = {
 		 */
 		AUTO_CLOSE: RequiredParams<'seconds'>
 		/**
+		 * C​o​n​t​i​n​u​e​ ​t​o​ ​{​h​o​s​t​}
+		 * @param {string} host
+		 */
+		CONTINUE_TO: RequiredParams<'host'>
+		/**
+		 * {​n​a​m​e​}​ ​a​s​k​s​ ​y​o​u​ ​t​o​ ​c​o​n​t​i​n​u​e​ ​a​t​ ​{​h​o​s​t​}​.​ ​T​h​i​s​ ​o​p​e​n​s​ ​y​o​u​r​ ​b​r​o​w​s​e​r​.
+		 * @param {string} host
+		 * @param {string} name
+		 */
+		CONTINUE_BODY: RequiredParams<'host' | 'name'>
+		/**
 		 * D​o​n​e
 		 */
 		DONE: string
@@ -3131,6 +3150,14 @@ export type TranslationFunctions = {
 			 * Accept credentials
 			 */
 			ACCEPT: () => LocalizedString
+			/**
+			 * A code is required to accept these credentials.
+			 */
+			TX_CODE_REQUIRED: () => LocalizedString
+			/**
+			 * Enter code
+			 */
+			TX_CODE_PLACEHOLDER: () => LocalizedString
 		}
 		CONNECTION_REQUEST: {
 			/**
@@ -4264,6 +4291,14 @@ export type TranslationFunctions = {
 		 * Closing automatically in {seconds} s
 		 */
 		AUTO_CLOSE: (arg: { seconds: number }) => LocalizedString
+		/**
+		 * Continue to {host}
+		 */
+		CONTINUE_TO: (arg: { host: string }) => LocalizedString
+		/**
+		 * {name} asks you to continue at {host}. This opens your browser.
+		 */
+		CONTINUE_BODY: (arg: { host: string, name: string }) => LocalizedString
 		/**
 		 * Done
 		 */
