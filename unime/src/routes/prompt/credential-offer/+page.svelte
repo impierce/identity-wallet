@@ -47,7 +47,8 @@
 
   const txCodeValue = $derived(useBoxes ? pinInput.value : fieldValue);
 
-  const complete = $derived(tx_code?.length ? txCodeValue.length === tx_code.length : txCodeValue.length > 0);
+  // Lengths count characters, not UTF-16 code units, so a character outside the BMP (an emoji) counts once.
+  const complete = $derived(tx_code?.length ? [...txCodeValue].length === tx_code.length : txCodeValue.length > 0);
 
   // Going back rejects the offer, just like the "Reject" button (which is disabled while loading).
   const reject = useBackNavigation(() => {
@@ -143,7 +144,8 @@
               // A numeric code only takes digits, also when pasted or autofilled. The length limit applies after
               // the non-digits are gone: a native `maxlength` would cut a pasted "1234 5678" to "1234 567" first.
               const raw = event.currentTarget.value;
-              const value = (numeric ? raw.replace(/\D/g, '') : raw).slice(0, tx_code.length || undefined);
+              const characters = [...(numeric ? raw.replace(/\D/g, '') : raw)];
+              const value = characters.slice(0, tx_code.length || undefined).join('');
               event.currentTarget.value = value;
               fieldValue = value;
             }}

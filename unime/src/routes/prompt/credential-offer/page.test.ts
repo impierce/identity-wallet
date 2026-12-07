@@ -96,6 +96,18 @@ describe('credential offer transaction code', () => {
     expect(field.value).toBe('ab-cd-ef');
   });
 
+  test('counts a text code by characters, not splitting an emoji', async () => {
+    renderOffer({ input_mode: 'text', length: 8 });
+    const field = screen.getByPlaceholderText<HTMLInputElement>('Enter code');
+
+    await fireEvent.input(field, { target: { value: 'abcdefg😀x' } });
+    expect(field.value).toBe('abcdefg😀');
+    expect(acceptButton()).toBeEnabled();
+
+    await fireEvent.input(field, { target: { value: 'abcdef😀' } });
+    expect(acceptButton()).toBeDisabled();
+  });
+
   test('takes any character for a text code in the single field', async () => {
     renderOffer({ input_mode: 'text' });
     const field = screen.getByPlaceholderText<HTMLInputElement>('Enter code');
