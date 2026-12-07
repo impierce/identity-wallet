@@ -66,11 +66,34 @@ describe('credential offer transaction code', () => {
     const field = screen.getByPlaceholderText<HTMLInputElement>('Enter code');
 
     expect(field).toHaveAttribute('inputmode', 'numeric');
-    expect(field).toHaveAttribute('maxlength', '8');
 
     await fireEvent.input(field, { target: { value: '12-34 ab5' } });
 
     expect(field.value).toBe('12345');
+  });
+
+  test('limits a numeric code to its length only after removing non-digits', async () => {
+    renderOffer({ input_mode: 'numeric', length: 8 });
+    const field = screen.getByPlaceholderText<HTMLInputElement>('Enter code');
+
+    // A native `maxlength` would cut a pasted "1234 5678" to "1234 567" before the space is removed.
+    expect(field).not.toHaveAttribute('maxlength');
+
+    await fireEvent.input(field, { target: { value: '1234 5678' } });
+    expect(field.value).toBe('12345678');
+    expect(acceptButton()).toBeEnabled();
+
+    await fireEvent.input(field, { target: { value: '1234 56789' } });
+    expect(field.value).toBe('12345678');
+  });
+
+  test('limits a text code to its length', async () => {
+    renderOffer({ input_mode: 'text', length: 8 });
+    const field = screen.getByPlaceholderText<HTMLInputElement>('Enter code');
+
+    await fireEvent.input(field, { target: { value: 'ab-cd-efgh' } });
+
+    expect(field.value).toBe('ab-cd-ef');
   });
 
   test('takes any character for a text code in the single field', async () => {

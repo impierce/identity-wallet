@@ -138,11 +138,12 @@
             placeholder={$LL.SCAN.CREDENTIAL_OFFER.TX_CODE_PLACEHOLDER()}
             inputmode={numeric ? 'numeric' : 'text'}
             autocomplete="one-time-code"
-            maxlength={tx_code.length || undefined}
             value={fieldValue}
             oninput={(event) => {
-              // A numeric code only takes digits, also when pasted or autofilled.
-              const value = numeric ? event.currentTarget.value.replace(/\D/g, '') : event.currentTarget.value;
+              // A numeric code only takes digits, also when pasted or autofilled. The length limit applies after
+              // the non-digits are gone: a native `maxlength` would cut a pasted "1234 5678" to "1234 567" first.
+              const raw = event.currentTarget.value;
+              const value = (numeric ? raw.replace(/\D/g, '') : raw).slice(0, tx_code.length || undefined);
               event.currentTarget.value = value;
               fieldValue = value;
             }}
