@@ -1449,7 +1449,7 @@ mod tests {
         let mut header = Header::new(Algorithm::HS256);
         header.typ = Some("entity-statement+jwt".to_string());
         header.kid = Some("test-key-1".to_string());
-        encode(&header, claims, &EncodingKey::from_secret(b"test_secret_key")).unwrap()
+        encode(&header, claims, &EncodingKey::from_secret(b"test_secret_key").unwrap()).unwrap()
     }
 
     /// Mounts a self-signed OpenID Federation Entity Configuration for `entity_id` on its own mock server.

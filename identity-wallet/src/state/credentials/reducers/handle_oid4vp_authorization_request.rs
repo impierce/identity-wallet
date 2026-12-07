@@ -498,8 +498,11 @@ async fn get_vp_token(
                     };
                     let signer = SubjectSigner::new(subject_manager.clone(), did_method, algorithm)?;
 
-                    let key_binding =
-                        KeyBinding::new(verifier_audience.to_string(), required_nonce.to_string(), Utc::now());
+                    let key_binding = KeyBinding::new(
+                        verifier_audience.to_string(),
+                        required_nonce.to_string(),
+                        identity_kit::vc::Timestamp::now(),
+                    );
                     let presented = sd_jwt_vc
                         .sd_jwt()
                         .clone()
