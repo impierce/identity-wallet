@@ -5,7 +5,7 @@ on:
     - cron: "0 3 * * *" # run at 3 AM every day
   workflow_dispatch:
   push:
-    branches: ["dev"]
+    branches: ["main"]
 
 permissions:
   contents: read

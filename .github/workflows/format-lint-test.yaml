@@ -2,14 +2,14 @@ name: Format, Lint, Test
 
 on:
   push:
-    branches: ["dev"]
+    branches: ["main"]
   pull_request:
-    branches: ["dev"]
+    branches: ["main"]
     # `ready_for_review` starts a run when a draft PR is marked as ready.
     types: [opened, synchronize, reopened, ready_for_review]
 
 # A new commit on a PR cancels the still-running checks of the previous commit.
-# Pushes to `dev` get a unique group per run, so they are never cancelled.
+# Pushes to `main` get a unique group per run, so they are never cancelled.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -25,7 +25,7 @@ env:
 
 jobs:
   unime_frontend:
-    # Skip draft PRs; pushes to `dev` always run.
+    # Skip draft PRs; pushes to `main` always run.
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
 
@@ -62,7 +62,7 @@ jobs:
         run: pnpm docs:app-reference --check
 
   changes:
-    # Skip draft PRs; pushes to `dev` always run.
+    # Skip draft PRs; pushes to `main` always run.
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     outputs:
@@ -85,7 +85,7 @@ jobs:
 
   rust:
     needs: changes
-    # Pushes to `dev` always run, so the Rust cache that PRs restore from stays fresh.
+    # Pushes to `main` always run, so the Rust cache that PRs restore from stays fresh.
     if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
 
@@ -102,8 +102,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          # PRs restore the cache from `dev` but don't save their own, so they can't evict it.
-          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          # PRs restore the cache from `main` but don't save their own, so they can't evict it.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install dependencies
         run: |
