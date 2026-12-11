@@ -4,6 +4,8 @@
 
 Accepted. Amends [ADR 0001](0001-did-based-client-identification.md): `/.well-known/did.json` is no longer mandatory
 for an OID4VCI credential issuer.
+Amended by [ADR 0006](0006-issuers-sharing-a-did.md): an issuer's connection is stored under its DID and its Entity
+Identifier.
 
 ## Context
 

@@ -76,7 +76,7 @@ Each branch can live in its own checkout (a git worktree next to this repository
 checkouts can run at the same time.
 
 ```sh
-# Create ../identity-wallet-<branch> for an existing or new branch (new branches start from origin/dev, or --from).
+# Create ../identity-wallet-<branch> for an existing or new branch (new branches start from origin/main, or --from).
 # Copies unime/.env and identity-wallet/.env from this checkout, runs pnpm install and generates the icons.
 pnpm checkout:branch feat/my-feature
 
@@ -280,7 +280,7 @@ external action. A successful local build is not by itself approval to release.
 
 ### Commit messages and PR titles
 
-PRs are squash-merged: PR title becomes commit message on `dev`. Same style for both.
+PRs are squash-merged: PR title becomes commit message on `main`. Same style for both.
 
 - Format: `<type>(<scope>): <subject>`, [Conventional Commits](https://www.conventionalcommits.org/)
 - Types: `build`, `chore`, `ci`, `docs`, `feat`, `fix`, `perf`, `refactor`, `revert`, `style`, `test`

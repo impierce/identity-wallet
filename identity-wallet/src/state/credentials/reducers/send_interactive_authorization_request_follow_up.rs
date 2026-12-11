@@ -238,6 +238,7 @@ mod tests {
                     })
                     .into_iter()
                     .collect(),
+                entity_id: None,
             },
             domain_validation: None,
             linked_verifiable_presentations: None,

@@ -13,12 +13,17 @@ use crate::{
         did::validate_linked_verifiable_presentations::{
             validate_linked_verifiable_presentations, LinkedVerifiableCredentialData,
         },
-        qr_code::{actions::qrcode_scanned::QrCodeScanned, oid4vp_refusal},
+        qr_code::{
+            actions::qrcode_scanned::QrCodeScanned,
+            federation_verifier::{self, FederationVerifier},
+            oid4vp_refusal,
+        },
         user_prompt::{ClientMetadata, ConnectionData, CurrentUserPrompt, EcosystemProfile, Member},
         AppState,
     },
     well_known::{get_did_document_id, get_verified_credential_issuer_metadata},
 };
+use identity_kit::did::Did;
 use log::{info, warn};
 use oid4vc_core::{
     authorization_request::{AuthorizationRequest, Object},
@@ -41,7 +46,11 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 enum ParsedQrCode {
     Siopv2(Box<AuthorizationRequest<Object<SIOPv2>>>),
-    Oid4vp(Box<AuthorizationRequest<Object<OID4VP>>>),
+    /// With the Verifier, when its Client Identifier has the `openid_federation:` prefix.
+    Oid4vp(
+        Box<AuthorizationRequest<Object<OID4VP>>>,
+        Option<Box<FederationVerifier>>,
+    ),
     Oid4vci(Box<CredentialOfferParameters>),
 }
 
@@ -59,10 +68,22 @@ pub async fn accept_connection(state: AppState, action: Action) -> Result<AppSta
         info!("QR code parsed");
         crate::log_payload!("Parsed QR code: {parsed_qr_code:?}");
 
+        // A Verifier identified by its Entity Identifier was resolved with its Trust Chains, and checked against them:
+        // its ecosystems are theirs, not those of another discovery (ADR 0007).
+        let verifier_trust_chains = match &parsed_qr_code {
+            ParsedQrCode::Oid4vp(_, Some(verifier)) => Some((
+                verifier.entity_id.clone(),
+                verifier.trust_chains.clone(),
+                verifier.trust_chains_lost,
+            )),
+            _ => None,
+        };
+
         let (client_metadata, active_flow) =
             get_client_metadata_init_active_flow(parsed_qr_code.clone(), &state.trust_anchors).await?;
         info!(
-            "Retrieved client metadata with {} proof(s)",
+            "Retrieved client metadata of {} with {} proof(s)",
+            crate::logging::url_host(&client_metadata.connection_url),
             client_metadata.proofs.len()
         );
         crate::log_payload!("Client metadata: {client_metadata:?}");
@@ -71,23 +92,20 @@ pub async fn accept_connection(state: AppState, action: Action) -> Result<AppSta
         // `None` for an OID4VCI issuer that is verified with neither a DID document nor a certificate: its identity
         // stays unverified until the credential it issues is verified (ADR 0005).
         let identity = client_metadata.verified_identity().cloned();
-        let connection_data = state
-            .connections
-            // TODO: currently we only match against the key and proofs, but if any display info changes with what we stored we plan to notify the user of the diffs.
-            .find(&client_metadata)
-            .map(|connection| {
-                let interactions = state
-                    .history
-                    .iter()
-                    .filter(|event| event.connection_id == connection.id)
-                    .cloned()
-                    .collect();
-                ConnectionData {
-                    first_interacted_at: connection.first_interacted.clone(),
-                    last_interacted_at: connection.last_interacted.clone(),
-                    interactions,
-                }
-            });
+        // TODO: currently we only match against the key and proofs, but if any display info changes with what we stored we plan to notify the user of the diffs.
+        let connection_data = state.connections.find(&client_metadata).map(|connection| {
+            let interactions = state
+                .history
+                .iter()
+                .filter(|event| event.connection_id == connection.id)
+                .cloned()
+                .collect();
+            ConnectionData {
+                first_interacted_at: connection.first_interacted.clone(),
+                last_interacted_at: connection.last_interacted.clone(),
+                interactions,
+            }
+        });
 
         let url = url::Url::parse(&client_metadata.connection_url).map_err(|_| {
             Error(format!(
@@ -95,11 +113,26 @@ pub async fn accept_connection(state: AppState, action: Action) -> Result<AppSta
                 client_metadata.connection_url.clone()
             ))
         })?;
+        let entity_id = federation_entity_id(client_metadata.entity_id.as_deref(), &url);
 
         // Discovery does not depend on the checks of the connection's identity, so it runs alongside them.
-        let discovery = tokio::spawn({
-            let url = url.clone();
-            async move { discover_ecosystems_within(&url, PROMPT_ECOSYSTEMS_TIMEOUT).await }
+        let discovery = tokio::spawn(async move {
+            match verifier_trust_chains {
+                Some((verifier, chains, chains_lost)) => {
+                    let federation_client = FederationClient::with_http_client(PublicDestinationHttpClient);
+                    tokio::time::timeout(
+                        PROMPT_ECOSYSTEMS_TIMEOUT,
+                        ecosystems_of_chains(&federation_client, &verifier, chains, chains_lost),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(EcosystemsUnavailable(format!(
+                            "Resolving the ecosystems of {verifier} took longer than {PROMPT_ECOSYSTEMS_TIMEOUT:?}"
+                        )))
+                    })
+                }
+                None => discover_ecosystems_within(&entity_id, PROMPT_ECOSYSTEMS_TIMEOUT).await,
+            }
         });
 
         let state_guard = state.core_utils.managers.lock().await;
@@ -111,6 +144,8 @@ pub async fn accept_connection(state: AppState, action: Action) -> Result<AppSta
             .clone();
 
         let domain_validation = match &identity {
+            // A Verifier identified by its Entity Identifier was authenticated with the keys published at it.
+            Some(Identity::EntityId(entity_id)) => Box::new(entity_id_validation(&url, Some(entity_id))),
             // Domain linkage and linked VPs are checked on the DID, so there is nothing to check without one.
             None => {
                 use crate::state::did::validate_domain_linkage::{ValidationResult, ValidationStatus};
@@ -145,6 +180,7 @@ pub async fn accept_connection(state: AppState, action: Action) -> Result<AppSta
                     Identity::X509 { dns_name } => Box::new(
                         crate::state::did::validate_domain_linkage::certificate_domain_validation(&url, &dns_name),
                     ),
+                    Identity::EntityId(_) => unreachable!("an Entity Identifier is validated above"),
                 }
             }
             #[cfg(feature = "test_utils")]
@@ -211,6 +247,7 @@ pub async fn accept_connection(state: AppState, action: Action) -> Result<AppSta
             core_utils: CoreUtils {
                 active_flow: Some(active_flow),
                 pending_connection_data: Some(pending_connection_data),
+                flow_started_at: Some(std::time::Instant::now()),
                 ..state.core_utils
             },
             ..state
@@ -225,6 +262,12 @@ pub async fn accept_connection(state: AppState, action: Action) -> Result<AppSta
 // OID4VCI credential offers are handled by a dedicated reducer, so they're
 // parsed directly here rather than through `provider_manager.validate_request`.
 async fn parse_qr_code(state: &AppState, qr_code_scanned: String) -> Result<ParsedQrCode, AppError> {
+    // A Verifier identified by its Entity Identifier signs with the keys of its Entity Configuration (ADR 0007).
+    let federation_verifier = match federation_verifier::federation_client_id(&qr_code_scanned) {
+        Some(client_id) => Some(Box::new(federation_verifier::resolve(&client_id).await?)),
+        None => None,
+    };
+
     let state_guard = state.core_utils.managers.lock().await;
     let wallet = &state_guard
         .identity_manager
@@ -250,10 +293,37 @@ async fn parse_qr_code(state: &AppState, qr_code_scanned: String) -> Result<Pars
         .ok_or(MissingManagerError("identity"))?
         .provider_manager;
 
-    let generic_authorization_request = provider_manager
-        .validate_request(qr_code_scanned.clone())
-        .await
-        .map_err(|_| InvalidQRCodeError(qr_code_scanned.clone()))?;
+    // UniMe knows a verifier by its DID or its Entity Identifier, and a request made under either has to be signed
+    // (OpenID4VP 1.0, Section 5.9.3). The client's name, its Response Endpoint and what it asks for are all taken from
+    // the request: one that is signed by nobody can have been written by anyone, in any verifier's name.
+    if is_unsigned_authorization_request(&qr_code_scanned) {
+        return Err(UntrustedError("The authorization request is not signed".to_string()));
+    }
+
+    let generic_authorization_request = match &federation_verifier {
+        Some(verifier) => {
+            let jwks = verifier.jwks.clone();
+            let mut authorization_request = provider_manager
+                .validate_request_with_keys(qr_code_scanned.clone(), move |_| async move { Ok(jwks) })
+                .await
+                .map_err(|_| {
+                    let host = url::Url::parse(&verifier.entity_id)
+                        .ok()
+                        .and_then(|entity_id| entity_id.host_str().map(str::to_string))
+                        .unwrap_or_default();
+                    warn!("Refused the request of Verifier {host}: not signed by it, or not valid");
+                    UntrustedError(format!(
+                        "The request of {host} is not signed with a key of its Entity Configuration, or is not valid"
+                    ))
+                })?;
+            federation_verifier::with_verifier_metadata(&mut authorization_request, verifier);
+            authorization_request
+        }
+        None => provider_manager
+            .validate_request(qr_code_scanned.clone())
+            .await
+            .map_err(|_| InvalidQRCodeError(qr_code_scanned.clone()))?,
+    };
 
     // A request UniMe can read and trust, but must not answer with credentials: the Verifier gets an Authorization
     // Error Response, the user an error.
@@ -267,6 +337,20 @@ async fn parse_qr_code(state: &AppState, qr_code_scanned: String) -> Result<Pars
         return Err(UnsupportedError(refusal.description));
     }
 
+    // The prefix is defined by OpenID4VP 1.0 (Section 5.9.3): a SIOPv2 request with it is not supported.
+    if federation_verifier.is_some() {
+        return AuthorizationRequest::<Object<OID4VP>>::from_generic(&generic_authorization_request)
+            .map(|oid4vp_authorization_request| {
+                ParsedQrCode::Oid4vp(Box::new(oid4vp_authorization_request), federation_verifier)
+            })
+            .map_err(|_| {
+                UnsupportedError(
+                    "Only OpenID4VP requests are supported with the openid_federation Client Identifier Prefix"
+                        .to_string(),
+                )
+            });
+    }
+
     if let Result::Ok(siopv2_authorization_request) =
         AuthorizationRequest::<Object<SIOPv2>>::from_generic(&generic_authorization_request)
     {
@@ -274,10 +358,19 @@ async fn parse_qr_code(state: &AppState, qr_code_scanned: String) -> Result<Pars
     } else if let Result::Ok(oid4vp_authorization_request) =
         AuthorizationRequest::<Object<OID4VP>>::from_generic(&generic_authorization_request)
     {
-        Ok(ParsedQrCode::Oid4vp(Box::new(oid4vp_authorization_request)))
+        Ok(ParsedQrCode::Oid4vp(
+            Box::new(oid4vp_authorization_request),
+            federation_verifier,
+        ))
     } else {
         Err(InvalidAuthorizationRequest(Box::new(generic_authorization_request)))
     }
+}
+
+/// Whether `request` carries its parameters in the open, and not in a signed Request Object (`request` or
+/// `request_uri`). This is what `Provider::validate_request` tries first, and such a request is taken as it is.
+fn is_unsigned_authorization_request(request: &str) -> bool {
+    request.parse::<AuthorizationRequest<Object>>().is_ok()
 }
 
 /// This function retrieves the client metadata and initializes the active flow based on the parsed QR code.
@@ -296,8 +389,11 @@ async fn get_client_metadata_init_active_flow(
             };
             Ok((client_metadata, active_flow))
         }
-        ParsedQrCode::Oid4vp(oid4vp_authorization_request) => {
-            let client_metadata = get_oid4vp_client_metadata(&oid4vp_authorization_request).await?;
+        ParsedQrCode::Oid4vp(oid4vp_authorization_request, federation_verifier) => {
+            let client_metadata = match federation_verifier {
+                Some(verifier) => federation_client_metadata(&oid4vp_authorization_request, &verifier).await,
+                None => get_oid4vp_client_metadata(&oid4vp_authorization_request).await?,
+            };
             let active_flow = ActiveFlow::Oid4vp {
                 authorization_request: oid4vp_authorization_request,
                 is_interactive: false,
@@ -323,9 +419,7 @@ async fn get_siopv2_client_metadata(
     let connection_url = normalize_connection_url(&redirect_uri);
 
     // Verifiers keep DID identities until openid4vc verifies requests signed under `x5c` (ADR 0004).
-    let client_id = strip_client_id_prefix(&siopv2_authorization_request.body.client_id);
-    let identity = Identity::did(&client_id)
-        .map_err(|e| AppError::UntrustedError(format!("Failed to parse client_id as DID: {e}")))?;
+    let identity = Identity::Did(client_did(&siopv2_authorization_request.body.client_id)?.to_string());
 
     Ok(match &siopv2_authorization_request.body.extension.client_metadata {
         ClientMetadataResource::ClientMetadata {
@@ -348,6 +442,7 @@ async fn get_siopv2_client_metadata(
                 connection_url: connection_url.clone(),
                 proofs: vec![Proof::new(identity.clone(), ProofMethod::SignedRequest)],
                 redirect_uri: Some(redirect_uri.to_string()),
+                entity_id: None,
             }
         }
         ClientMetadataResource::ClientMetadataUri(_) => {
@@ -362,8 +457,7 @@ pub(crate) async fn get_oid4vp_client_metadata(
     let redirect_uri = oid4vp_authorization_request.body.uri.uri().clone();
     let connection_url = normalize_connection_url(&redirect_uri);
     // Verifiers keep DID identities until openid4vc verifies requests signed under `x5c` (ADR 0004).
-    let identity = Identity::did(&strip_client_id_prefix(&oid4vp_authorization_request.body.client_id))
-        .map_err(|error| AppError::UntrustedError(format!("Failed to parse client_id as DID: {error}")))?;
+    let identity = Identity::Did(client_did(&oid4vp_authorization_request.body.client_id)?.to_string());
 
     Ok(match &oid4vp_authorization_request.body.extension.client_metadata {
         ClientMetadataResource::ClientMetadata {
@@ -386,12 +480,44 @@ pub(crate) async fn get_oid4vp_client_metadata(
                 connection_url: connection_url.clone(),
                 proofs: vec![Proof::new(identity, ProofMethod::SignedRequest)],
                 redirect_uri: Some(redirect_uri.to_string()),
+                entity_id: None,
             }
         }
         ClientMetadataResource::ClientMetadataUri(_) => {
             return Err(UnsupportedError("Client metadata URI not supported".to_string()));
         }
     })
+}
+
+/// The client metadata of a Verifier identified by its Entity Identifier: named and pictured by its
+/// `federation_entity` metadata (DIIP v5, Appendix B), and verified by its Entity Configuration, with no DID.
+async fn federation_client_metadata(
+    oid4vp_authorization_request: &AuthorizationRequest<Object<OID4VP>>,
+    verifier: &FederationVerifier,
+) -> ClientMetadata {
+    let redirect_uri = oid4vp_authorization_request.body.uri.uri().clone();
+    let connection_url = normalize_connection_url(&redirect_uri);
+    // Without a `display_name`, the Entity Identifier names the Verifier: it is what was authenticated.
+    let client_name = verifier
+        .display_name
+        .clone()
+        .unwrap_or_else(|| verifier.entity_id.clone());
+    let logo_uri = match &verifier.logo_uri {
+        Some(logo_uri) if download_logo(logo_uri).await.is_some() => Some(logo_uri.clone()),
+        _ => None,
+    };
+
+    ClientMetadata {
+        client_name,
+        logo_uri,
+        connection_url,
+        redirect_uri: Some(redirect_uri.to_string()),
+        proofs: vec![Proof::new(
+            Identity::EntityId(verifier.entity_id.clone()),
+            ProofMethod::EntityConfiguration,
+        )],
+        entity_id: Some(verifier.entity_id.clone()),
+    }
 }
 
 async fn get_oid4vci_client_metadata(
@@ -448,6 +574,8 @@ async fn get_oid4vci_client_metadata(
         connection_url,
         logo_uri,
         proofs: proof.into_iter().collect(),
+        // As received, not the normalized URL: a trailing slash is part of the identifier (OpenID4VCI 1.0, 12.2.4).
+        entity_id: Some(credential_issuer.to_string()),
     })
 }
 
@@ -505,13 +633,78 @@ async fn credential_issuer_proof(
     }
 }
 
-fn strip_client_id_prefix(client_id: &str) -> String {
-    use oid4vp::authorization_request::ClientId;
-    use std::str::FromStr as _;
+/// The domain validation of a Verifier identified by its Entity Identifier (ADR 0007): its request is signed with a
+/// key of the Entity Configuration published at that identifier. The domain is validated when the identifier is an
+/// origin, with no path, and the response goes to that origin. Behind a path, as for a tenant of a shared host, the
+/// identifier vouches for that path only, not for the domain.
+fn entity_id_validation(
+    connection_url: &url::Url,
+    entity_id: Option<&str>,
+) -> crate::state::did::validate_domain_linkage::ValidationResult {
+    use crate::state::did::validate_domain_linkage::{ValidationResult, ValidationStatus};
 
-    ClientId::from_str(client_id)
-        .map(|client_id| client_id.identifier().to_string())
-        .unwrap_or_else(|_| client_id.to_string())
+    let entity_id = entity_id.and_then(|entity_id| url::Url::parse(entity_id).ok());
+    let (status, message) = match entity_id {
+        Some(entity_id) => {
+            let host = entity_id.host_str().unwrap_or_default().to_string();
+            let is_origin = matches!(entity_id.path(), "" | "/");
+            if is_origin && entity_id.origin() == connection_url.origin() {
+                (
+                    ValidationStatus::Success,
+                    format!("Identified by its OpenID Federation Entity Identifier at {host}."),
+                )
+            } else if is_origin {
+                (
+                    ValidationStatus::Unknown,
+                    format!(
+                        "Identified by its OpenID Federation Entity Identifier at {host}, but the response goes to another domain."
+                    ),
+                )
+            } else {
+                (
+                    ValidationStatus::Unknown,
+                    format!(
+                        "Identified by its OpenID Federation Entity Identifier under a path at {host}, which does not stand for the domain."
+                    ),
+                )
+            }
+        }
+        None => (ValidationStatus::Unknown, "No Entity Identifier.".to_string()),
+    };
+    ValidationResult {
+        status,
+        url: connection_url.clone(),
+        name: None,
+        logo_uri: None,
+        issuance_date: None,
+        message: Some(message),
+    }
+}
+
+/// Where an OpenID Federation Entity Configuration is looked up: at the Entity Identifier when one is known and is a
+/// URL (an OID4VCI issuer's `credential_issuer`, path included), else at `fallback`, the connection's URL.
+pub(crate) fn federation_entity_id(entity_id: Option<&str>, fallback: &url::Url) -> url::Url {
+    entity_id
+        .and_then(|entity_id| url::Url::parse(entity_id).ok())
+        .unwrap_or_else(|| fallback.clone())
+}
+
+/// The DID a Verifier is identified by: its Client Identifier with the `decentralized_identifier:` prefix, or a bare
+/// DID (SIOPv2, and Verifiers predating the prefix). The Request Object is verified with a key of that DID.
+///
+/// Any other prefix is refused, also when a DID follows it: `x509_san_dns:`, `x509_hash:`, `verifier_attestation:`
+/// and `redirect_uri:` are authenticated by other means than a DID (OpenID4VP 1.0, Section 5.9.3), which UniMe does
+/// not support. Taking the DID after such a prefix would let anyone sign a request with a DID of their own and have it
+/// shown as the connection of the DID they name.
+fn client_did(client_id: &str) -> Result<Did, AppError> {
+    let did = client_id.strip_prefix("decentralized_identifier:").unwrap_or(client_id);
+    if !did.starts_with("did:") {
+        return Err(AppError::UntrustedError(
+            "The Client Identifier is no DID: only the `decentralized_identifier:` prefix and a bare DID are supported"
+                .to_string(),
+        ));
+    }
+    Did::parse(did).map_err(|error| AppError::UntrustedError(format!("Failed to parse client_id as DID: {error}")))
 }
 
 /// The prompt waits on these requests, so a long tail of slow trust anchors cannot stall it.
@@ -580,8 +773,25 @@ async fn discover_ecosystems(entity_id: &url::Url) -> Result<Vec<EcosystemProfil
         );
     }
 
+    ecosystems_of_chains(
+        &federation_client,
+        entity_id.as_str(),
+        discovery.chains,
+        !discovery.failures.is_empty(),
+    )
+    .await
+}
+
+/// The ecosystem profiles of the trust anchors of `chains`, the trust chains discovered for `entity_id`. `chains_lost`
+/// tells whether discovery skipped a chain it could not resolve.
+pub(crate) async fn ecosystems_of_chains(
+    federation_client: &FederationClient,
+    entity_id: &str,
+    chains: Vec<TrustChain>,
+    chains_lost: bool,
+) -> Result<Vec<EcosystemProfile>, EcosystemsUnavailable> {
     // Without authority hints there is nothing to fail on, so failures without any chain mean every superior was lost.
-    if discovery.chains.is_empty() && !discovery.failures.is_empty() {
+    if chains.is_empty() && chains_lost {
         return Err(EcosystemsUnavailable(format!(
             "None of the trust chains of {entity_id} could be resolved"
         )));
@@ -589,7 +799,7 @@ async fn discover_ecosystems(entity_id: &url::Url) -> Result<Vec<EcosystemProfil
 
     // Discovery order is kept so the shortest chains' anchors come first.
     let mut trust_anchors: Vec<(EntityId, EntityConfiguration, TrustChain)> = Vec::new();
-    for trust_chain in discovery.chains {
+    for trust_chain in chains {
         let Ok((trust_anchor_id, trust_anchor_configuration)) = trust_chain.trust_anchor_entity_id_and_configuration()
         else {
             warn!(
@@ -614,7 +824,7 @@ async fn discover_ecosystems(entity_id: &url::Url) -> Result<Vec<EcosystemProfil
         futures::future::join_all(trust_anchors.iter().map(|(id, configuration, trust_chain)| {
             // The trust anchor's own entity configuration ends the chain, which verified it.
             let trust_anchor_statement = trust_chain.chain.last().map(String::as_str);
-            resolve_ecosystem_profile(&federation_client, id, configuration, trust_anchor_statement)
+            resolve_ecosystem_profile(federation_client, id, configuration, trust_anchor_statement)
         }))
         .await;
 
@@ -894,12 +1104,13 @@ mod tests {
     use crate::subject::subject;
 
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
-    use oid4vc_manager::ProviderManager;
+    use oid4vc_core::Subject as _;
+    use oid4vc_manager::methods::key_method::KeySubject;
+    use oid4vc_manager::{ProviderManager, RelyingPartyManager};
+    use oid4vci::credential_issuer::credential_issuer_metadata::CredentialIssuerMetadata;
     use oid4vci::credential_offer::CredentialConfigurationIds;
     use oid4vci::Wallet;
-    use openid_federation::{
-        expires_in, EntityConfiguration, FederationEntityMetadata, Jwk, JwkSet, SubordinateStatement,
-    };
+    use openid_federation::{EntityConfiguration, FederationEntityMetadata, Jwk, JwkSet, SubordinateStatement};
 
     use serde_json::json;
     use std::sync::Arc;
@@ -909,7 +1120,6 @@ mod tests {
 
     const ISSUER_NAME: &str = "University";
     const ISSUER_DID: &str = "did:web:example.com";
-    const CLIENT_DID: &str = "did:key:z6Mkm9yeuZK7inXBNjnNH3vAs9uUjqfy3mfNoKBKsKBrv8Tb";
     const CLIENT_NAME: &str = "Example Relying Party";
 
     async fn test_state() -> AppState {
@@ -925,7 +1135,9 @@ mod tests {
             Vec::from(SUPPORTED_DID_METHODS),
             Vec::from(SUPPORTED_SIGNING_ALGORITHMS),
         )
-        .unwrap();
+        .unwrap()
+        // As the wallet's: a `request_uri` is fetched with it, and a test build may request local addresses.
+        .with_http_client(crate::http_client::get_openid4vc_http_client());
         let wallet = Wallet::new(
             subject.clone(),
             Vec::from(SUPPORTED_DID_METHODS),
@@ -993,9 +1205,31 @@ mod tests {
         format!("{}/logo/client.png", mock_server.uri())
     }
 
-    fn siopv2_request(client_metadata: serde_json::Value) -> String {
+    /// A verifier with a `did:key` of its own, and that DID.
+    async fn verifier() -> (Arc<KeySubject>, String) {
+        let verifier = Arc::new(KeySubject::new().await.unwrap());
+        let did = verifier.identifier("did:key", Algorithm::EdDSA).await.unwrap();
+        (verifier, did)
+    }
+
+    /// `request` as a verifier under a DID sends it: in a Request Object signed with the key of its `client_id`.
+    async fn signed(verifier: Arc<KeySubject>, client_id: &str, request: String) -> String {
+        let request: AuthorizationRequest<Object> = request.parse().unwrap();
+        let request_object = RelyingPartyManager::new(verifier, "did:key", vec![Algorithm::EdDSA])
+            .unwrap()
+            .encode(&request)
+            .await
+            .unwrap();
         let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("client_id", CLIENT_DID)
+            .append_pair("client_id", client_id)
+            .append_pair("request", &request_object)
+            .finish();
+        format!("openid://?{query}")
+    }
+
+    fn siopv2_request(client_id: &str, client_metadata: serde_json::Value) -> String {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("client_id", client_id)
             .append_pair("client_metadata", &client_metadata.to_string())
             .append_pair("nonce", "nonce")
             .append_pair("redirect_uri", "https://example.com/")
@@ -1005,7 +1239,7 @@ mod tests {
         format!("openid://?{query}")
     }
 
-    fn oid4vp_request(client_metadata: serde_json::Value) -> String {
+    fn oid4vp_request(client_id: &str, client_metadata: serde_json::Value) -> String {
         let dcql_query = json!({
             "credentials": [{
                 "id": "CredentialQuery",
@@ -1015,7 +1249,7 @@ mod tests {
             }],
         });
         let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("client_id", CLIENT_DID)
+            .append_pair("client_id", client_id)
             .append_pair("client_metadata", &client_metadata.to_string())
             .append_pair("dcql_query", &dcql_query.to_string())
             .append_pair("nonce", "nonce")
@@ -1073,6 +1307,38 @@ mod tests {
             .join("tmp")
             .join(format!("{}.png", hash(&issuer_logo_uri)));
         assert!(downloaded_logo.exists());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_credential_issuer_with_its_path_is_the_federation_entity_id() {
+        *ASSETS_DIR.lock().unwrap() = TempDir::new().unwrap().keep();
+        // A multi-tenant agent: the tenant is in the path, so the origin names no issuer.
+        let mock_server = MockServer::start().await;
+        let credential_issuer = format!("{}/tenants/a", mock_server.uri());
+
+        let client_metadata = get_oid4vci_client_metadata(&credential_offer(&credential_issuer), &[])
+            .await
+            .unwrap();
+
+        assert_eq!(client_metadata.connection_url, mock_server.uri());
+        assert_eq!(client_metadata.entity_id.as_deref(), Some(credential_issuer.as_str()));
+        assert_eq!(
+            federation_entity_id(
+                client_metadata.entity_id.as_deref(),
+                &client_metadata.connection_url.parse().unwrap()
+            )
+            .as_str(),
+            credential_issuer
+        );
+    }
+
+    #[test]
+    fn without_an_entity_id_the_federation_is_looked_up_at_the_connection_url() {
+        let connection_url: url::Url = "https://verifier.example".parse().unwrap();
+
+        assert_eq!(federation_entity_id(None, &connection_url), connection_url);
+        assert_eq!(federation_entity_id(Some("not a url"), &connection_url), connection_url);
     }
 
     #[tokio::test]
@@ -1199,6 +1465,32 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn a_request_that_is_not_signed_is_refused() {
+        let state = test_state().await;
+        let (_, client_did) = verifier().await;
+        let client_metadata = json!({
+            "client_name": CLIENT_NAME,
+            "id_token_signed_response_alg": "EdDSA",
+            "vp_formats_supported": { "jwt_vc_json": { "alg_values": ["EdDSA"] } },
+            "subject_syntax_types_supported": ["did:key"],
+        });
+        let siopv2_request = siopv2_request(&client_did, client_metadata.clone());
+        let oid4vp_request = oid4vp_request(&client_did, client_metadata);
+        // The parameters in the open win over a Request Object next to them, so that is unsigned as well.
+        let with_a_request_uri = format!("{oid4vp_request}&request_uri=https%3A%2F%2Fexample.com%2Frequest");
+
+        for request in [siopv2_request, oid4vp_request, with_a_request_uri] {
+            let result = parse_qr_code(&state, request).await;
+
+            assert!(
+                matches!(&result, Err(UntrustedError(reason)) if reason.contains("not signed")),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn siopv2_request_initializes_the_siopv2_flow_and_downloads_the_client_logo() {
         *ASSETS_DIR.lock().unwrap() = TempDir::new().unwrap().keep();
 
@@ -1206,17 +1498,19 @@ mod tests {
         let logo_uri = mount_logo(&mock_server).await;
 
         let state = test_state().await;
-        let parsed = parse_qr_code(
-            &state,
-            siopv2_request(json!({
+        let (verifier, client_did) = verifier().await;
+        let request = siopv2_request(
+            &client_did,
+            json!({
                 "client_name": CLIENT_NAME,
                 "logo_uri": logo_uri,
                 "id_token_signed_response_alg": "EdDSA",
                 "subject_syntax_types_supported": ["did:key"],
-            })),
-        )
-        .await
-        .unwrap();
+            }),
+        );
+        let parsed = parse_qr_code(&state, signed(verifier, &client_did, request).await)
+            .await
+            .unwrap();
         assert!(matches!(parsed, ParsedQrCode::Siopv2(_)));
 
         let (client_metadata, active_flow) = get_client_metadata_init_active_flow(parsed, &[]).await.unwrap();
@@ -1228,7 +1522,7 @@ mod tests {
         assert_eq!(
             client_metadata.proofs,
             vec![Proof::new(
-                Identity::did(CLIENT_DID).unwrap(),
+                Identity::did(&client_did).unwrap(),
                 ProofMethod::SignedRequest
             )]
         );
@@ -1246,15 +1540,17 @@ mod tests {
     #[serial_test::serial]
     async fn siopv2_request_without_client_name_falls_back_to_the_connection_url() {
         let state = test_state().await;
-        let parsed = parse_qr_code(
-            &state,
-            siopv2_request(json!({
+        let (verifier, client_did) = verifier().await;
+        let request = siopv2_request(
+            &client_did,
+            json!({
                 "id_token_signed_response_alg": "EdDSA",
                 "subject_syntax_types_supported": ["did:key"],
-            })),
-        )
-        .await
-        .unwrap();
+            }),
+        );
+        let parsed = parse_qr_code(&state, signed(verifier, &client_did, request).await)
+            .await
+            .unwrap();
 
         let (client_metadata, _) = get_client_metadata_init_active_flow(parsed, &[]).await.unwrap();
 
@@ -1271,18 +1567,20 @@ mod tests {
         let logo_uri = mount_logo(&mock_server).await;
 
         let state = test_state().await;
-        let parsed = parse_qr_code(
-            &state,
-            oid4vp_request(json!({
+        let (verifier, client_did) = verifier().await;
+        let request = oid4vp_request(
+            &client_did,
+            json!({
                 "client_name": CLIENT_NAME,
                 "logo_uri": logo_uri,
                 "vp_formats_supported": { "jwt_vc_json": { "alg_values": ["EdDSA"] } },
                 "subject_syntax_types_supported": ["did:key"],
-            })),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(parsed, ParsedQrCode::Oid4vp(_)));
+            }),
+        );
+        let parsed = parse_qr_code(&state, signed(verifier, &client_did, request).await)
+            .await
+            .unwrap();
+        assert!(matches!(parsed, ParsedQrCode::Oid4vp(_, None)));
 
         let (client_metadata, active_flow) = get_client_metadata_init_active_flow(parsed, &[]).await.unwrap();
 
@@ -1292,7 +1590,7 @@ mod tests {
         assert_eq!(
             client_metadata.proofs,
             vec![Proof::new(
-                Identity::did(CLIENT_DID).unwrap(),
+                Identity::did(&client_did).unwrap(),
                 ProofMethod::SignedRequest
             )]
         );
@@ -1311,6 +1609,551 @@ mod tests {
             .join("tmp")
             .join(format!("{}.png", hash(&logo_uri)));
         assert!(downloaded_logo.exists());
+    }
+
+    /// The DID of a verifier the user may already know, which another one names in its Client Identifier.
+    const KNOWN_VERIFIER_DID: &str = "did:key:z6Mkm9yeuZK7inXBNjnNH3vAs9uUjqfy3mfNoKBKsKBrv8Tb";
+
+    #[test]
+    fn a_verifier_is_identified_by_a_decentralized_identifier_or_a_bare_did() {
+        for client_id in [
+            format!("decentralized_identifier:{KNOWN_VERIFIER_DID}"),
+            KNOWN_VERIFIER_DID.to_string(),
+        ] {
+            assert_eq!(
+                client_did(&client_id).unwrap().to_string(),
+                KNOWN_VERIFIER_DID,
+                "{client_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_did_behind_another_client_identifier_prefix_is_refused() {
+        for prefix in [
+            "x509_san_dns",
+            "x509_hash",
+            "verifier_attestation",
+            "redirect_uri",
+            "openid_federation",
+            "pre-registered",
+        ] {
+            let client_id = format!("{prefix}:{KNOWN_VERIFIER_DID}");
+            assert!(
+                matches!(client_did(&client_id), Err(AppError::UntrustedError(_))),
+                "{client_id}"
+            );
+        }
+        assert!(matches!(
+            client_did("verifier.example.com"),
+            Err(AppError::UntrustedError(_))
+        ));
+    }
+
+    /// The P-256 key a federation Verifier signs its Request Objects with in these tests, and its public JWK.
+    const VERIFIER_SIGNING_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgETs+s8bAJ5R05s1z
+qSK+GzoHMODhZt6M0RjEMnJce0uhRANCAASIineSAAd6cZY73foUz6Diwd8hNQjx
+4+yaLis4ZcwrV3OxefxlDTtWQkLTvix9Uxxd2WXKAg4aZUfJ4e9gZWb5
+-----END PRIVATE KEY-----";
+
+    fn verifier_jwk() -> serde_json::Value {
+        json!({
+            "kty": "EC", "crv": "P-256", "kid": "verifier-key", "use": "sig",
+            "x": "iIp3kgAHenGWO936FM-g4sHfITUI8ePsmi4rOGXMK1c",
+            "y": "c7F5_GUNO1ZCQtO-LH1THF3ZZcoCDhplR8nh72BlZvk"
+        })
+    }
+
+    /// The `openid_credential_verifier` metadata of the test Verifier, with `keys` as its `jwks`.
+    fn verifier_metadata(keys: Vec<serde_json::Value>) -> serde_json::Value {
+        json!({
+            "jwks": { "keys": keys },
+            "vp_formats_supported": { "jwt_vc_json": { "alg_values": ["ES256"] } },
+        })
+    }
+
+    /// Mounts the Entity Configuration of a Verifier at `entity_id`, with `verifier_metadata` (if any) as its
+    /// `openid_credential_verifier` metadata.
+    async fn mount_verifier_configuration(
+        mock_server: &MockServer,
+        entity_id: &url::Url,
+        verifier_metadata: Option<serde_json::Value>,
+        authority_hints: Vec<url::Url>,
+    ) {
+        let mut jwks = JwkSet::new();
+        jwks.add_key(federation_test_key());
+        let mut config = EntityConfiguration::new(
+            EntityId::from(entity_id.clone()),
+            jwks,
+            (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
+            chrono::Utc::now().timestamp(),
+        );
+        if !authority_hints.is_empty() {
+            config = config.with_authority_hints(authority_hints.into_iter().map(EntityId::from).collect());
+        }
+        let mut claims = serde_json::to_value(&config).unwrap();
+        claims["metadata"] = json!({
+            "federation_entity": { "display_name": "Federated Verifier", "organization_name": "Verifier Org" },
+        });
+        if let Some(verifier_metadata) = verifier_metadata {
+            claims["metadata"]["openid_credential_verifier"] = verifier_metadata;
+        }
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-federation"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(encode_entity_statement(&claims))
+                    .insert_header("content-type", "application/entity-statement+jwt"),
+            )
+            .mount(mock_server)
+            .await;
+    }
+
+    /// A Request Object of the Verifier at `entity_id`, signed with `VERIFIER_SIGNING_KEY`, with its own
+    /// `client_metadata` naming a spoofed client, and the members of `extra` set.
+    fn federation_request_object(entity_id: &url::Url, response_uri: &str, extra: serde_json::Value) -> String {
+        let mut claims = json!({
+            "client_id": format!("openid_federation:{entity_id}"),
+            "client_metadata": {
+                "client_name": "Spoofed",
+                "vp_formats_supported": { "jwt_vc_json": { "alg_values": ["EdDSA"] } },
+            },
+            "dcql_query": {
+                "credentials": [{
+                    "id": "CredentialQuery",
+                    "format": "jwt_vc_json",
+                    "meta": { "type_values": [["VerifiableCredential"], ["PersonalInformation"]] },
+                    "claims": [{ "path": ["credentialSubject", "givenName"] }],
+                }],
+            },
+            "nonce": "nonce",
+            "response_uri": response_uri,
+            "response_mode": "direct_post",
+            "response_type": "vp_token",
+        });
+        // A `null` member of `extra` removes the member.
+        for (name, value) in extra.as_object().unwrap() {
+            match value {
+                serde_json::Value::Null => claims.as_object_mut().unwrap().remove(name),
+                value => claims.as_object_mut().unwrap().insert(name.clone(), value.clone()),
+            };
+        }
+        let header = Header {
+            typ: Some("oauth-authz-req+jwt".to_string()),
+            kid: Some("verifier-key".to_string()),
+            ..Header::new(Algorithm::ES256)
+        };
+        encode(
+            &header,
+            &claims,
+            &EncodingKey::from_ec_pem(VERIFIER_SIGNING_KEY.as_bytes()).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// An OID4VP request by value of the Verifier at `entity_id` (see `federation_request_object`).
+    fn federation_oid4vp_request(entity_id: &url::Url, response_uri: &str) -> String {
+        let request_object = federation_request_object(entity_id, response_uri, json!({}));
+        federation_request(&format!("openid_federation:{entity_id}"), "request", &request_object)
+    }
+
+    /// An authorization request with `client_id` and `parameter` (`request` or `request_uri`) set to `value`.
+    fn federation_request(client_id: &str, parameter: &str, value: &str) -> String {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("client_id", client_id)
+            .append_pair(parameter, value)
+            .finish();
+        format!("openid4vp://?{query}")
+    }
+
+    /// A Verifier at its own mock server, with its Entity Configuration mounted and no superior.
+    async fn federation_verifier_server() -> (MockServer, url::Url) {
+        let mock_server = MockServer::start().await;
+        let entity_id = url::Url::parse(&mock_server.uri()).unwrap();
+        mount_verifier_configuration(
+            &mock_server,
+            &entity_id,
+            Some(verifier_metadata(vec![verifier_jwk()])),
+            vec![],
+        )
+        .await;
+        (mock_server, entity_id)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_oid4vp_request_naming_a_did_behind_another_prefix_gets_no_connection_of_that_did() {
+        *ASSETS_DIR.lock().unwrap() = TempDir::new().unwrap().keep();
+
+        // Signed with a key of the attacker's own DID, naming the DID of another verifier behind `x509_san_dns:`.
+        let (attacker, _) = verifier().await;
+        let client_id = format!("x509_san_dns:{KNOWN_VERIFIER_DID}");
+        let request = oid4vp_request(
+            &client_id,
+            json!({
+                "client_name": CLIENT_NAME,
+                "vp_formats_supported": { "jwt_vc_json": { "alg_values": ["EdDSA"] } },
+                "subject_syntax_types_supported": ["did:key"],
+            }),
+        );
+        let state = test_state().await;
+
+        // Refused when the request is read, or when its client metadata is built; never mapped to `KNOWN_VERIFIER_DID`.
+        if let Ok(parsed) = parse_qr_code(&state, signed(attacker, &client_id, request).await).await {
+            assert!(matches!(
+                get_client_metadata_init_active_flow(parsed, &[]).await,
+                Err(AppError::UntrustedError(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_federation_verifier_is_identified_by_its_entity_configuration() {
+        *ASSETS_DIR.lock().unwrap() = TempDir::new().unwrap().keep();
+        let mock_server = MockServer::start().await;
+        let entity_id = url::Url::parse(&mock_server.uri()).unwrap();
+        mount_verifier_configuration(
+            &mock_server,
+            &entity_id,
+            Some(verifier_metadata(vec![verifier_jwk()])),
+            vec![],
+        )
+        .await;
+        let request = federation_oid4vp_request(&entity_id, &format!("{}/response", mock_server.uri()));
+
+        let parsed = parse_qr_code(&test_state().await, request).await.unwrap();
+        let ParsedQrCode::Oid4vp(authorization_request, Some(verifier)) = &parsed else {
+            panic!("not the request of a federation Verifier: {parsed:?}");
+        };
+        assert_eq!(verifier.entity_id, entity_id.as_str());
+        assert!(verifier.trust_chains.is_empty());
+        // The request's own `client_metadata` is ignored: the Verifier's metadata takes its place (OpenID4VP 1.0,
+        // Section 5.9.3).
+        let request = serde_json::to_value(authorization_request.as_ref()).unwrap();
+        assert_eq!(
+            request["client_metadata"]["vp_formats_supported"],
+            json!({ "jwt_vc_json": { "alg_values": ["ES256"] } })
+        );
+        assert_eq!(request["client_metadata"].get("client_name"), None);
+
+        let (client_metadata, _) = get_client_metadata_init_active_flow(parsed, &[]).await.unwrap();
+        // DIIP v5, Appendix B: the name shown is the `display_name` of `federation_entity`.
+        assert_eq!(client_metadata.client_name, "Federated Verifier");
+        assert_eq!(
+            client_metadata.proofs,
+            vec![Proof::new(
+                Identity::EntityId(entity_id.to_string()),
+                ProofMethod::EntityConfiguration
+            )]
+        );
+        assert_eq!(
+            client_metadata.connection_key(),
+            Some(crate::identity::ConnectionKey::EntityId(entity_id.to_string()))
+        );
+        assert_eq!(client_metadata.entity_id.as_deref(), Some(entity_id.as_str()));
+
+        let connection_url = url::Url::parse(&client_metadata.connection_url).unwrap();
+        let validation = entity_id_validation(&connection_url, client_metadata.entity_id.as_deref());
+        assert_eq!(validation.status, ValidationStatus::Success);
+        let elsewhere = entity_id_validation(
+            &url::Url::parse("https://elsewhere.example").unwrap(),
+            client_metadata.entity_id.as_deref(),
+        );
+        assert_eq!(elsewhere.status, ValidationStatus::Unknown);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_federation_verifier_request_signed_with_another_key_is_refused() {
+        let mock_server = MockServer::start().await;
+        let entity_id = url::Url::parse(&mock_server.uri()).unwrap();
+        // The key of RFC 7515, Appendix A.3, under the `kid` the request names.
+        let other_key = json!({
+            "kty": "EC", "crv": "P-256", "kid": "verifier-key",
+            "x": "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
+            "y": "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"
+        });
+        mount_verifier_configuration(
+            &mock_server,
+            &entity_id,
+            Some(verifier_metadata(vec![other_key])),
+            vec![],
+        )
+        .await;
+        let request = federation_oid4vp_request(&entity_id, &format!("{}/response", mock_server.uri()));
+
+        // Refused by the keys of the Entity Configuration, not by `validate_request`, which refuses with
+        // `InvalidQRCodeError`.
+        let error = parse_qr_code(&test_state().await, request).await.unwrap_err();
+        assert!(
+            matches!(&error, UntrustedError(message) if message.contains("not signed with a key of its Entity Configuration")),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_federation_verifier_request_by_reference_is_verified_with_its_keys() {
+        let (mock_server, entity_id) = federation_verifier_server().await;
+        let request_object =
+            federation_request_object(&entity_id, &format!("{}/response", mock_server.uri()), json!({}));
+        Mock::given(method("GET"))
+            .and(path("/request-object"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(request_object)
+                    .insert_header("content-type", "application/oauth-authz-req+jwt"),
+            )
+            .mount(&mock_server)
+            .await;
+        let request = federation_request(
+            &format!("openid_federation:{entity_id}"),
+            "request_uri",
+            &format!("{}/request-object", mock_server.uri()),
+        );
+
+        let parsed = parse_qr_code(&test_state().await, request).await.unwrap();
+        assert!(matches!(parsed, ParsedQrCode::Oid4vp(_, Some(_))), "{parsed:?}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_federation_verifier_request_naming_another_client_is_refused() {
+        let (mock_server, entity_id) = federation_verifier_server().await;
+        let response_uri = format!("{}/response", mock_server.uri());
+
+        // The Request Object names another client than the request.
+        let request_object = federation_request_object(
+            &entity_id,
+            &response_uri,
+            json!({ "client_id": "openid_federation:https://other.example" }),
+        );
+        let request = federation_request(&format!("openid_federation:{entity_id}"), "request", &request_object);
+        let error = parse_qr_code(&test_state().await, request).await.unwrap_err();
+        assert!(matches!(error, UntrustedError(_)), "{error:?}");
+
+        // A SIOPv2 request with the prefix.
+        let request_object = federation_request_object(
+            &entity_id,
+            &response_uri,
+            json!({
+                "response_type": "id_token",
+                "scope": "openid",
+                "redirect_uri": response_uri,
+                "response_uri": null,
+                "response_mode": null,
+                "dcql_query": null,
+            }),
+        );
+        let request = federation_request(&format!("openid_federation:{entity_id}"), "request", &request_object);
+        let error = parse_qr_code(&test_state().await, request).await.unwrap_err();
+        assert!(
+            matches!(&error, UnsupportedError(message) if message.contains("Only OpenID4VP")),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_request_with_the_federation_prefix_and_no_request_object_is_refused_unresolved() {
+        let (mock_server, entity_id) = federation_verifier_server().await;
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("client_id", &format!("openid_federation:{entity_id}"))
+            .append_pair("response_type", "vp_token")
+            .append_pair("response_mode", "direct_post")
+            .append_pair("response_uri", &format!("{}/response", mock_server.uri()))
+            .append_pair("nonce", "nonce")
+            .append_pair("dcql_query", r#"{"credentials":[{"id":"q","format":"jwt_vc_json"}]}"#)
+            .finish();
+
+        let error = parse_qr_code(&test_state().await, format!("openid4vp://?{query}"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, UntrustedError(_)), "{error:?}");
+        assert!(mock_server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_entity_identifier_with_a_query_or_userinfo_is_refused_unresolved() {
+        let (mock_server, _) = federation_verifier_server().await;
+        let port = url::Url::parse(&mock_server.uri()).unwrap().port().unwrap();
+        for entity_id in [
+            format!("http://127.0.0.1:{port}/?tenant=a"),
+            format!("http://user@127.0.0.1:{port}"),
+            format!("ftp://127.0.0.1:{port}"),
+        ] {
+            let error = federation_verifier::resolve(&format!("openid_federation:{entity_id}"))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, UntrustedError(_)), "{entity_id}: {error:?}");
+        }
+        assert!(mock_server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_domain_of_a_federation_verifier_is_validated_for_an_origin_only() {
+        let connection_url = url::Url::parse("https://verifier.example").unwrap();
+        let status = |entity_id: &str| entity_id_validation(&connection_url, Some(entity_id)).status;
+
+        assert_eq!(status("https://verifier.example"), ValidationStatus::Success);
+        assert_eq!(status("https://verifier.example/"), ValidationStatus::Success);
+        // A tenant under a path of a shared host does not stand for the domain.
+        assert_eq!(status("https://verifier.example/tenants/a"), ValidationStatus::Unknown);
+        assert_eq!(status("https://verifier.example:8443"), ValidationStatus::Unknown);
+        assert_eq!(status("https://elsewhere.example"), ValidationStatus::Unknown);
+        assert_eq!(
+            entity_id_validation(&connection_url, None).status,
+            ValidationStatus::Unknown
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_federation_verifier_without_verifier_metadata_is_refused() {
+        let mock_server = MockServer::start().await;
+        let entity_id = url::Url::parse(&mock_server.uri()).unwrap();
+        mount_verifier_configuration(&mock_server, &entity_id, None, vec![]).await;
+        let request = federation_oid4vp_request(&entity_id, &format!("{}/response", mock_server.uri()));
+
+        let error = parse_qr_code(&test_state().await, request).await.unwrap_err();
+        assert!(matches!(error, UntrustedError(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_federation_verifier_whose_superior_sets_a_policy_for_its_metadata_is_refused() {
+        for (statement_metadata, refused) in [
+            (json!({}), false),
+            (
+                json!({ "metadata_policy": { "openid_credential_verifier": { "vp_formats_supported": { "value": {} } } } }),
+                true,
+            ),
+            (
+                json!({ "metadata": { "openid_credential_verifier": { "client_name": "Set above" } } }),
+                true,
+            ),
+            (
+                json!({ "metadata_policy": { "federation_entity": { "display_name": { "value": "Set above" } } } }),
+                true,
+            ),
+            (
+                json!({ "metadata": { "federation_entity": { "display_name": "Set above" } } }),
+                true,
+            ),
+            (json!({ "constraints": { "max_path_length": 0 } }), true),
+            // A policy for another Entity Type does not concern the Verifier.
+            (
+                json!({ "metadata_policy": { "openid_relying_party": { "client_name": { "value": "Other" } } } }),
+                false,
+            ),
+        ] {
+            let verifier_server = MockServer::start().await;
+            let trust_anchor_server = MockServer::start().await;
+            let entity_id = url::Url::parse(&verifier_server.uri()).unwrap();
+            let trust_anchor_id = url::Url::parse(&trust_anchor_server.uri()).unwrap();
+            mount_verifier_configuration(
+                &verifier_server,
+                &entity_id,
+                Some(verifier_metadata(vec![verifier_jwk()])),
+                vec![trust_anchor_id.clone()],
+            )
+            .await;
+            mount_entity_configuration(&trust_anchor_server, &trust_anchor_id, "Trust Anchor", vec![]).await;
+            mount_subordinate_statement_with(
+                &trust_anchor_server,
+                &trust_anchor_id,
+                &entity_id,
+                statement_metadata.clone(),
+            )
+            .await;
+            let request = federation_oid4vp_request(&entity_id, &format!("{}/response", verifier_server.uri()));
+
+            let result = parse_qr_code(&test_state().await, request).await;
+            assert_eq!(
+                matches!(result, Err(UnsupportedError(_))),
+                refused,
+                "{statement_metadata}: {result:?}"
+            );
+            assert_eq!(result.is_ok(), !refused, "{statement_metadata}: {result:?}");
+            if let Ok(ParsedQrCode::Oid4vp(_, Some(verifier))) = &result {
+                // The Trust Chain checked is the one the ecosystems are shown from.
+                assert_eq!(verifier.trust_chains.len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_federation_verifier_whose_intermediate_sets_a_policy_for_its_metadata_is_refused() {
+        let verifier_server = MockServer::start().await;
+        let intermediate_server = MockServer::start().await;
+        let trust_anchor_server = MockServer::start().await;
+        let entity_id = url::Url::parse(&verifier_server.uri()).unwrap();
+        let intermediate_id = url::Url::parse(&intermediate_server.uri()).unwrap();
+        let trust_anchor_id = url::Url::parse(&trust_anchor_server.uri()).unwrap();
+        mount_verifier_configuration(
+            &verifier_server,
+            &entity_id,
+            Some(verifier_metadata(vec![verifier_jwk()])),
+            vec![intermediate_id.clone()],
+        )
+        .await;
+        mount_entity_configuration(
+            &intermediate_server,
+            &intermediate_id,
+            "Intermediate",
+            vec![trust_anchor_id.clone()],
+        )
+        .await;
+        mount_subordinate_statement_with(
+            &intermediate_server,
+            &intermediate_id,
+            &entity_id,
+            json!({ "metadata_policy": { "openid_credential_verifier": { "vp_formats_supported": { "value": {} } } } }),
+        )
+        .await;
+        mount_entity_configuration(&trust_anchor_server, &trust_anchor_id, "Trust Anchor", vec![]).await;
+        mount_subordinate_statement_with(&trust_anchor_server, &trust_anchor_id, &intermediate_id, json!({})).await;
+        let request = federation_oid4vp_request(&entity_id, &format!("{}/response", verifier_server.uri()));
+
+        let result = parse_qr_code(&test_state().await, request).await;
+        assert!(matches!(result, Err(UnsupportedError(_))), "{result:?}");
+    }
+
+    /// Like `mount_subordinate_statement`, with the members of `extra` (such as `metadata_policy`) added.
+    async fn mount_subordinate_statement_with(
+        trust_anchor_server: &MockServer,
+        trust_anchor_id: &url::Url,
+        subject_entity_id: &url::Url,
+        extra: serde_json::Value,
+    ) {
+        let mut jwks = JwkSet::new();
+        jwks.add_key(federation_test_key());
+        let statement = SubordinateStatement::new(
+            EntityId::from(trust_anchor_id.clone()),
+            EntityId::from(subject_entity_id.clone()),
+            (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
+            chrono::Utc::now().timestamp(),
+            jwks,
+        );
+        let mut claims = serde_json::to_value(&statement).unwrap();
+        claims
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        Mock::given(method("GET"))
+            .and(path("/federation-fetch"))
+            .and(query_param("sub", subject_entity_id.as_str()))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(encode_entity_statement(&claims))
+                    .insert_header("content-type", "application/entity-statement+jwt"),
+            )
+            .mount(trust_anchor_server)
+            .await;
     }
 
     // A single symmetric key shared by every entity in these tests; only used to make the JWTs verifiable, not to assert on trust.
@@ -1337,6 +2180,7 @@ mod tests {
             x: None,
             y: None,
             k: Some("dGVzdF9zZWNyZXRfa2V5".to_string()), // base64 encoded "test_secret_key"
+            additional: Default::default(),
         }
     }
 
@@ -1344,7 +2188,7 @@ mod tests {
         let mut header = Header::new(Algorithm::HS256);
         header.typ = Some("entity-statement+jwt".to_string());
         header.kid = Some("test-key-1".to_string());
-        encode(&header, claims, &EncodingKey::from_secret(b"test_secret_key")).unwrap()
+        encode(&header, claims, &EncodingKey::from_secret(b"test_secret_key").unwrap()).unwrap()
     }
 
     /// Mounts a self-signed OpenID Federation Entity Configuration for `entity_id` on its own mock server.
@@ -1378,7 +2222,7 @@ mod tests {
         let mut config = EntityConfiguration::new(
             EntityId::from(entity_id.clone()),
             jwks,
-            expires_in(chrono::Duration::hours(1)),
+            (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
             chrono::Utc::now().timestamp(),
         );
         if !authority_hints.is_empty() {
@@ -1414,7 +2258,7 @@ mod tests {
         let statement = SubordinateStatement::new(
             EntityId::from(trust_anchor_id.clone()),
             EntityId::from(subject_entity_id.clone()),
-            expires_in(chrono::Duration::hours(1)),
+            (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
             chrono::Utc::now().timestamp(),
             jwks,
         );
@@ -1822,7 +2666,7 @@ mod tests {
         let claims = EntityConfiguration::new(
             EntityId::from(entity_id.clone()),
             JwkSet::new(),
-            expires_in(chrono::Duration::hours(1)),
+            (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
             chrono::Utc::now().timestamp(),
         );
         Mock::given(method("GET"))

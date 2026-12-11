@@ -49,12 +49,21 @@ fn migrate_v0_to_v1(app_state_object: &mut Map<String, Value>) -> anyhow::Result
 /// the `client_id` of the client metadata of a pending `accept_connection` prompt. Version 1 did not record how a DID
 /// was verified, so the proof's method is `migrated`, and the connection is keyed by the DID until it is verified again
 /// and found by that DID.
+///
+/// A verifier identified by its Entity Identifier has no DID (ADR 0007): its connection is keyed by its `entity_id`, and
+/// the client metadata `identified_by_entity_id` becomes a `migrated` proof of the Entity Identifier. An issuer's
+/// `entity_id` stays on its connection (ADR 0006).
 fn migrate_v1_to_v2(app_state_object: &mut Map<String, Value>) -> anyhow::Result<(), AppError> {
     if let Some(connections) = app_state_object.get_mut("connections").and_then(Value::as_array_mut) {
         for connection in connections.iter_mut().filter_map(Value::as_object_mut) {
             let did = take_did(connection, "did");
-            connection.insert("key".to_string(), json!({ "did": did.clone().unwrap_or_default() }));
-            connection.insert("proofs".to_string(), migrated_proofs(did));
+            let entity_id = non_empty_string(connection.get("entity_id"));
+            let (key, proofs) = match (did, entity_id) {
+                (None, Some(entity_id)) => (json!({ "entity_id": entity_id }), migrated_entity_id_proofs(entity_id)),
+                (did, _) => (json!({ "did": did.clone().unwrap_or_default() }), migrated_proofs(did)),
+            };
+            connection.insert("key".to_string(), key);
+            connection.insert("proofs".to_string(), proofs);
         }
     }
 
@@ -64,7 +73,13 @@ fn migrate_v1_to_v2(app_state_object: &mut Map<String, Value>) -> anyhow::Result
         .and_then(Value::as_object_mut)
     {
         let did = take_did(client_metadata, "client_id");
-        client_metadata.insert("proofs".to_string(), migrated_proofs(did));
+        let identified_by_entity_id = client_metadata.remove("identified_by_entity_id") == Some(Value::Bool(true));
+        let entity_id = non_empty_string(client_metadata.get("entity_id"));
+        let proofs = match (did, entity_id) {
+            (None, Some(entity_id)) if identified_by_entity_id => migrated_entity_id_proofs(entity_id),
+            (did, _) => migrated_proofs(did),
+        };
+        client_metadata.insert("proofs".to_string(), proofs);
     }
 
     app_state_object.insert("version".to_string(), Value::from(2));
@@ -77,6 +92,19 @@ fn take_did(object: &mut Map<String, Value>, field: &str) -> Option<String> {
         Some(Value::String(did)) if !did.is_empty() => Some(did),
         _ => None,
     }
+}
+
+/// `value` as an owned string, if it is a non-empty string.
+fn non_empty_string(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// The proofs of a verifier identified by its Entity Identifier by version 1 (ADR 0007).
+fn migrated_entity_id_proofs(entity_id: String) -> Value {
+    json!([{ "identity": format!("openid_federation:{entity_id}"), "method": "migrated" }])
 }
 
 /// The proofs of a DID verified by version 1, none without a DID.
@@ -172,6 +200,73 @@ mod tests {
             json!([{ "identity": "did:web:verifier.example", "method": "migrated" }])
         );
         assert!(client_metadata.get("client_id").is_none());
+    }
+
+    #[test]
+    fn entity_identifiers_are_kept_when_migrating_to_v2() {
+        let connection = |did: Option<&str>, entity_id: &str| {
+            let mut connection = json!({
+                "id": entity_id,
+                "name": "Party",
+                "url": "https://agent.example",
+                "entity_id": entity_id,
+                "verified": false,
+                "first_interacted": "2026-01-01T00:00:00Z",
+                "last_interacted": "2026-01-01T00:00:00Z"
+            });
+            if let Some(did) = did {
+                connection["did"] = json!(did);
+            }
+            connection
+        };
+        let app_state_object: Map<String, Value> = serde_json::from_value(json!({
+            "version": 1,
+            "connections": [
+                // A tenant of a multi-tenant agent (ADR 0006).
+                connection(Some("did:web:agent.example"), "https://agent.example/tenants/a"),
+                // A verifier identified by its Entity Identifier (ADR 0007).
+                connection(None, "https://verifier.example"),
+            ],
+            "current_user_prompt": {
+                "type": "accept-connection",
+                "client_metadata": {
+                    "client_name": "Verifier",
+                    "logo_uri": null,
+                    "connection_url": "https://verifier.example",
+                    "redirect_uri": null,
+                    "entity_id": "https://verifier.example",
+                    "identified_by_entity_id": true
+                },
+                "connection_data": null,
+                "domain_validation": { "status": "Success", "url": "https://verifier.example/" }
+            }
+        }))
+        .unwrap();
+
+        let app_state = apply_state_migrations(app_state_object, 1).unwrap();
+        let app_state_value = serde_json::to_value(&app_state).unwrap();
+
+        let tenant = &app_state_value["connections"][0];
+        assert_eq!(tenant["key"], json!({ "did": "did:web:agent.example" }));
+        assert_eq!(
+            tenant["proofs"],
+            json!([{ "identity": "did:web:agent.example", "method": "migrated" }])
+        );
+        assert_eq!(tenant["entity_id"], "https://agent.example/tenants/a");
+        let verifier = &app_state_value["connections"][1];
+        assert_eq!(verifier["key"], json!({ "entity_id": "https://verifier.example" }));
+        assert_eq!(
+            verifier["proofs"],
+            json!([{ "identity": "openid_federation:https://verifier.example", "method": "migrated" }])
+        );
+        assert_eq!(verifier["entity_id"], "https://verifier.example");
+        let client_metadata = &app_state_value["current_user_prompt"]["client_metadata"];
+        assert_eq!(
+            client_metadata["proofs"],
+            json!([{ "identity": "openid_federation:https://verifier.example", "method": "migrated" }])
+        );
+        assert!(client_metadata.get("identified_by_entity_id").is_none());
+        assert_eq!(client_metadata["entity_id"], "https://verifier.example");
     }
 
     #[test]

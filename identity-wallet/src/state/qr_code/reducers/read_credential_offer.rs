@@ -252,6 +252,7 @@ mod tests {
                     crate::identity::Identity::did("did:example:123").unwrap(),
                     crate::identity::ProofMethod::WellKnownDidDocument,
                 )],
+                entity_id: None,
             },
             connection_data: None,
             domain_validation: Box::new(ValidationResult {

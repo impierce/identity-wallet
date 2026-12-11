@@ -328,6 +328,8 @@ const nl_NL = {
       NAVBAR_TITLE: 'Credential Aanbod',
       DESCRIPTION: 'biedt u de volgende credentials aan',
       ACCEPT: 'Accepteer credentials',
+      TX_CODE_REQUIRED: 'Er is een code nodig om deze credentials te accepteren.',
+      TX_CODE_PLACEHOLDER: 'Voer de code in',
     },
     CONNECTION_REQUEST: {
       NAVBAR_TITLE: 'Credential Aanvraag',
@@ -494,6 +496,12 @@ const nl_NL = {
         NATIONALITY: 'Nationaliteit',
         BIRTH_DATE: 'Geboortedatum',
         BIRTH_PLACE: 'Geboorteplaats',
+      },
+      STRUCTURED: {
+        ITEM: 'Item {position}',
+        ENTRY: 'Regel {position}',
+        FIELDS: '{count} {{veld|velden}}',
+        ENTRIES: '{count} {{regel|regels}}',
       },
     },
     ACTIONS: {
@@ -697,6 +705,8 @@ const nl_NL = {
     NO_RESPONSE: 'Geen antwoord',
     UNKNOWN_ERROR: 'unknown_error',
     AUTO_CLOSE: 'Sluit automatisch over {seconds} s',
+    CONTINUE_TO: 'Verder naar {host}',
+    CONTINUE_BODY: '{name} vraagt je om verder te gaan op {host}. Hiervoor wordt je browser geopend.',
     DONE: 'Klaar',
     TRY_AGAIN: 'Opnieuw proberen',
     COPY_DETAILS: 'Foutdetails kopiëren',

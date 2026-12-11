@@ -9,17 +9,25 @@ use ts_rs::TS;
 /// §5.9.3 for a party named by a `dNSName` of its certificate.
 const X509_SAN_DNS: &str = "x509_san_dns:";
 
-/// Who a party is, as the wallet has verified it: by a DID, or by an X.509 certificate chain that validates against one
-/// of the wallet's trust anchors and whose leaf certificate has the DNS name.
+/// The prefix of an identity verified with OpenID Federation: the client identifier prefix of OpenID4VP 1.0 §5.9.3 for
+/// a party named by its Entity Identifier (ADR 0007).
+const OPENID_FEDERATION: &str = "openid_federation:";
+
+/// Who a party is, as the wallet has verified it: by a DID, by an X.509 certificate chain that validates against one
+/// of the wallet's trust anchors and whose leaf certificate has the DNS name, or by the Entity Configuration published
+/// at its OpenID Federation Entity Identifier.
 ///
-/// Serialized as a string: a DID as the DID, an X.509 identity as `x509_san_dns:<DNS name>`. Connections stored before
-/// X.509 identities existed hold a DID string, which reads as [`Identity::Did`].
+/// Serialized as a string: a DID as the DID, an X.509 identity as `x509_san_dns:<DNS name>`, an Entity Identifier as
+/// `openid_federation:<Entity Identifier>`. Connections stored before X.509 identities existed hold a DID string, which
+/// reads as [`Identity::Did`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Identity {
     /// A DID, verified with its DID document.
     Did(String),
     /// A DNS name, verified with an X.509 certificate chain.
     X509 { dns_name: String },
+    /// An OpenID Federation Entity Identifier, an `https` URL, verified with the Entity Configuration published at it.
+    EntityId(String),
 }
 
 impl Identity {
@@ -32,7 +40,7 @@ impl Identity {
     pub fn as_did(&self) -> Option<&str> {
         match self {
             Self::Did(did) => Some(did),
-            Self::X509 { .. } => None,
+            Self::X509 { .. } | Self::EntityId(_) => None,
         }
     }
 }
@@ -49,6 +57,7 @@ impl fmt::Display for Identity {
         match self {
             Self::Did(did) => f.write_str(did),
             Self::X509 { dns_name } => write!(f, "{X509_SAN_DNS}{dns_name}"),
+            Self::EntityId(entity_id) => write!(f, "{OPENID_FEDERATION}{entity_id}"),
         }
     }
 }
@@ -56,11 +65,14 @@ impl fmt::Display for Identity {
 impl From<&str> for Identity {
     /// Reads a stored identity. A DID is not checked again: it was checked when the identity was verified.
     fn from(identity: &str) -> Self {
-        match identity.strip_prefix(X509_SAN_DNS) {
-            Some(dns_name) => Self::X509 {
+        if let Some(dns_name) = identity.strip_prefix(X509_SAN_DNS) {
+            Self::X509 {
                 dns_name: dns_name.to_owned(),
-            },
-            None => Self::Did(identity.to_owned()),
+            }
+        } else if let Some(entity_id) = identity.strip_prefix(OPENID_FEDERATION) {
+            Self::EntityId(entity_id.to_owned())
+        } else {
+            Self::Did(identity.to_owned())
         }
     }
 }
@@ -89,6 +101,9 @@ pub enum ProofMethod {
     SignedMetadata,
     /// A request signed with a key of the DID (SIOPv2, OpenID4VP).
     SignedRequest,
+    /// An OpenID4VP request signed with a key of the `openid_credential_verifier` metadata in the Entity Configuration
+    /// published at the party's Entity Identifier (ADR 0007).
+    EntityConfiguration,
     /// The DID that signs the credentials of an issuer that is not verified otherwise (ADR 0005). It verifies nobody: it
     /// only records the DID, so that later credentials of the issuer are held to it.
     CredentialSignature,
@@ -118,17 +133,22 @@ impl Proof {
     }
 }
 
-/// What a connection is found by: the DNS name of the party when a proof binds it to one, otherwise its DID.
+/// What a connection is found by: the Entity Identifier of a party verified with it, the DNS name of the party when a
+/// proof binds it to one, otherwise its DID. An issuer's connection is found by its key and its Entity Identifier
+/// (`Connection::entity_id`, ADR 0006).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "bindings/connections/ConnectionKey.ts")]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionKey {
     Domain(String),
     Did(String),
+    EntityId(String),
 }
 
 impl ConnectionKey {
     /// The key of the party at `connection_url` verified by `proofs`:
+    /// - the Entity Identifier, for a party verified with its Entity Configuration: one under a path, such as a tenant
+    ///   of a shared host, does not stand for the DNS name (ADR 0007);
     /// - the DNS name of a certificate, for a party verified with one;
     /// - the DID of a party verified by its signed request, or by a version of UniMe that did not record how;
     /// - otherwise the host of `connection_url`: its DID document is served there, or it is an issuer that is not
@@ -136,6 +156,7 @@ impl ConnectionKey {
     pub fn of(connection_url: &str, proofs: &[Proof]) -> Option<Self> {
         for proof in proofs {
             match (&proof.method, &proof.identity) {
+                (_, Identity::EntityId(entity_id)) => return Some(Self::EntityId(entity_id.clone())),
                 (_, Identity::X509 { dns_name }) => return Some(Self::Domain(dns_name.to_ascii_lowercase())),
                 (ProofMethod::SignedRequest | ProofMethod::Migrated, Identity::Did(did)) => {
                     return Some(Self::Did(did.clone()))
@@ -162,6 +183,7 @@ impl fmt::Display for ConnectionKey {
         match self {
             Self::Domain(domain) => f.write_str(domain),
             Self::Did(did) => f.write_str(did),
+            Self::EntityId(entity_id) => f.write_str(entity_id),
         }
     }
 }
@@ -183,7 +205,12 @@ mod tests {
             serde_json::to_value(&x509).unwrap(),
             json!("x509_san_dns:issuer.example")
         );
-        for identity in [did, x509] {
+        let entity_id = Identity::EntityId("https://verifier.example/tenant".to_owned());
+        assert_eq!(
+            serde_json::to_value(&entity_id).unwrap(),
+            json!("openid_federation:https://verifier.example/tenant")
+        );
+        for identity in [did, x509, entity_id] {
             let value = serde_json::to_value(&identity).unwrap();
             assert_eq!(serde_json::from_value::<Identity>(value).unwrap(), identity);
         }
@@ -218,6 +245,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(ConnectionKey::Did("did:key:z6Mk".to_owned())).unwrap(),
             json!({ "did": "did:key:z6Mk" })
+        );
+        assert_eq!(
+            serde_json::to_value(ConnectionKey::EntityId("https://verifier.example".to_owned())).unwrap(),
+            json!({ "entity_id": "https://verifier.example" })
         );
     }
 
@@ -259,6 +290,17 @@ mod tests {
                 Some(ConnectionKey::Did("did:key:z6Mk".to_owned()))
             );
         }
+        // An Entity Identifier is the key of the party verified with its Entity Configuration, path included.
+        assert_eq!(
+            ConnectionKey::of(
+                url,
+                &[Proof::new(
+                    Identity::EntityId("https://issuer.example/tenant".to_owned()),
+                    ProofMethod::EntityConfiguration
+                )]
+            ),
+            Some(ConnectionKey::EntityId("https://issuer.example/tenant".to_owned()))
+        );
         assert_eq!(ConnectionKey::of("not a url", &[]), None);
     }
 
@@ -269,6 +311,7 @@ mod tests {
             ProofMethod::WellKnownDidDocument,
             ProofMethod::SignedMetadata,
             ProofMethod::SignedRequest,
+            ProofMethod::EntityConfiguration,
             ProofMethod::Migrated,
         ] {
             assert!(method.verifies());
