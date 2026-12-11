@@ -94,11 +94,14 @@ pub const APP_STATE_VERSION: u32 = 2;
 
 /// The inner state of the application managed by Tauri. When the state is serialized in order to be sent to the
 /// frontend, the `core_utils` field (including managers and active flow context) is skipped.
-#[derive(Default, Serialize, Deserialize, Derivative, TS, Clone)]
-#[derivative(Debug)]
+#[derive(Serialize, Deserialize, Derivative, TS, Clone)]
+#[derivative(Debug, Default)]
 #[ts(export)]
 #[serde(default)]
 pub struct AppState {
+    /// The version of the serialized state. A new state is of the current version, so that it is not migrated when it
+    /// is loaded; a state file without the field is of version 0 (see `persistence::load_state`).
+    #[derivative(Default(value = "APP_STATE_VERSION"))]
     pub version: u32,
     // TODO: improve this field to include all active dids, right now it has to be derived from the preferred key type which did is actually stored here for did:key and did:jwk. An improvement could look like: #[ts(type = "Map<[string, string], string>")] \n pub dids: HashMap<(String, Algorithm), String>.
     pub dids: HashMap<String, String>,
