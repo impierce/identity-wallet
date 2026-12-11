@@ -1250,13 +1250,9 @@ type RootTranslation = {
 			 */
 			TITLE: string
 			/**
-			 * D​I​D
+			 * I​d​e​n​t​i​t​y
 			 */
-			DID: string
-			/**
-			 * E​n​t​i​t​y​ ​I​d​e​n​t​i​f​i​e​r
-			 */
-			ENTITY_ID: string
+			IDENTITY: string
 			/**
 			 * V​i​e​w​ ​o​n​ ​e​x​p​l​o​r​e​r
 			 */
@@ -3511,13 +3507,9 @@ export type TranslationFunctions = {
 			 */
 			TITLE: () => LocalizedString
 			/**
-			 * DID
+			 * Identity
 			 */
-			DID: () => LocalizedString
-			/**
-			 * Entity Identifier
-			 */
-			ENTITY_ID: () => LocalizedString
+			IDENTITY: () => LocalizedString
 			/**
 			 * View on explorer
 			 */

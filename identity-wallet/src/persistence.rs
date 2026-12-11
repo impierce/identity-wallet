@@ -331,6 +331,41 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// A new state is saved at the current version, so loading it migrates nothing: the migration to version 2 would
+    /// replace the `key` and `proofs` of its connections with those of a `did` it does not have.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_new_state_loads_as_it_was_saved() {
+        use crate::identity::{ConnectionKey, Identity, Proof, ProofMethod};
+        use crate::state::connections::{Connection, Connections};
+
+        *STATE_FILE.lock().unwrap() = TempDir::new().unwrap().keep().join("state.json");
+        let connection = Connection::new(
+            "Issuer".to_string(),
+            "https://issuer.example".to_string(),
+            ConnectionKey::Domain("issuer.example".to_string()),
+            vec![Proof::new(
+                Identity::did("did:web:issuer.example").unwrap(),
+                ProofMethod::WellKnownDidDocument,
+            )],
+            None,
+            None,
+            None,
+        );
+        let app_state = AppState {
+            connections: Connections(vec![connection.clone()]),
+            ..AppState::default()
+        };
+        assert_eq!(app_state.version, APP_STATE_VERSION);
+
+        save_state(&app_state).await.unwrap();
+        let loaded = load_state().await.unwrap();
+
+        assert_eq!(loaded.version, APP_STATE_VERSION);
+        assert_eq!(loaded.connections.0[0].key, connection.key);
+        assert_eq!(loaded.connections.0[0].proofs, connection.proofs);
+    }
+
     #[test]
     #[serial_test::serial]
     fn persist_asset_replaces_asset_with_other_extension() {
