@@ -337,7 +337,7 @@ const de_DE = {
       DESCRIPTION: 'Akzeptiere nur Verbindungen, die du erwartest und denen du vertraust.',
       UNVERIFIED_IDENTITY_TITLE: 'Identität nicht verifiziert',
       UNVERIFIED_IDENTITY_DESCRIPTION:
-        'UniMe findet kein DID-Dokument dieses Ausstellers. Sein Credential wird geprüft und die Verbindung mit der DID verknüpft, die es signiert hat.',
+        'UniMe kann nicht bestätigen, wer hinter diesem Aussteller steht. Das Credential wird trotzdem darauf geprüft, dass es nicht verändert wurde.',
       KNOWN_CONNECTION: 'Bekannte Verbindung',
       FIRST_INTERACTION: 'Erste Interaktion: {duration}',
       LAST_INTERACTION: 'Letzte Interaktion: {duration}',

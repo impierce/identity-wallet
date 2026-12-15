@@ -885,7 +885,7 @@ type RootTranslation = {
 			 */
 			UNVERIFIED_IDENTITY_TITLE: string
 			/**
-			 * U​n​i​M​e​ ​c​a​n​’​t​ ​f​i​n​d​ ​t​h​i​s​ ​i​s​s​u​e​r​’​s​ ​D​I​D​ ​d​o​c​u​m​e​n​t​.​ ​I​t​s​ ​c​r​e​d​e​n​t​i​a​l​ ​i​s​ ​c​h​e​c​k​e​d​,​ ​a​n​d​ ​t​h​e​ ​c​o​n​n​e​c​t​i​o​n​ ​i​s​ ​l​i​n​k​e​d​ ​t​o​ ​t​h​e​ ​D​I​D​ ​t​h​a​t​ ​s​i​g​n​e​d​ ​i​t​.
+			 * U​n​i​M​e​ ​c​a​n​’​t​ ​c​o​n​f​i​r​m​ ​w​h​o​ ​i​s​ ​b​e​h​i​n​d​ ​t​h​i​s​ ​i​s​s​u​e​r​.​ ​T​h​e​ ​c​r​e​d​e​n​t​i​a​l​ ​i​s​ ​s​t​i​l​l​ ​c​h​e​c​k​e​d​ ​t​o​ ​m​a​k​e​ ​s​u​r​e​ ​i​t​ ​h​a​s​n​’​t​ ​b​e​e​n​ ​c​h​a​n​g​e​d​.
 			 */
 			UNVERIFIED_IDENTITY_DESCRIPTION: string
 			/**
@@ -3177,7 +3177,7 @@ export type TranslationFunctions = {
 			 */
 			UNVERIFIED_IDENTITY_TITLE: () => LocalizedString
 			/**
-			 * UniMe can’t find this issuer’s DID document. Its credential is checked, and the connection is linked to the DID that signed it.
+			 * UniMe can’t confirm who is behind this issuer. The credential is still checked to make sure it hasn’t been changed.
 			 */
 			UNVERIFIED_IDENTITY_DESCRIPTION: () => LocalizedString
 			/**
