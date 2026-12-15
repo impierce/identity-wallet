@@ -12,3 +12,5 @@ overrides:
   # @sveltejs/kit resolves cookie 0.6.0 — GHSA-pxg6-pf52-xh8x, out-of-bounds characters accepted.
   # Held at 0.7.x: cookie 1.x and later changed the API @sveltejs/kit imports.
   cookie@<0.7.0: '^0.7.0'
+  # @tailwindcss/typography pins postcss-selector-parser 6.0.10 — quadratic selector parsing.
+  postcss-selector-parser@<6.1.5: '^6.1.6'
