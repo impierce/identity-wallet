@@ -12,6 +12,16 @@ use oid4vci::credential_issuer::credential_issuer_metadata::CredentialIssuerMeta
 use serde_json::{Map, Value};
 use url::Url;
 
+/// How far the `exp`, `nbf` and `iat` of a JWT signed under an `x5c` chain may miss the wallet's clock: the clocks of
+/// a phone and a server differ by seconds, and a token issued in the same second must not count as issued in the future.
+/// The same as the `jsonwebtoken` default the wallet's DID-signed `jwt_vc_json` credentials are checked with.
+const CLOCK_LEEWAY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The options every JWT signed under an `x5c` chain is validated with: identity-kit's defaults, with [`CLOCK_LEEWAY`].
+fn validation_options() -> JwtValidationOptions {
+    JwtValidationOptions::new().with_leeway(CLOCK_LEEWAY)
+}
+
 /// A resolver that validates `x5c` chains against `trust_anchors`, CA certificates in PEM.
 fn resolver(trust_anchors: &[String]) -> anyhow::Result<X509Resolver> {
     X509Resolver::from_pem(&trust_anchors.join("\n")).context("Invalid trust anchor")
@@ -118,7 +128,7 @@ async fn verify_signed_metadata(
     credential_issuer: &Url,
     trust_anchors: &[String],
 ) -> anyhow::Result<(Identity, identity_kit::jose::JwtClaims)> {
-    let options = JwtValidationOptions::new().with_required_claims(["sub", "iat"]);
+    let options = validation_options().with_required_claims(["sub", "iat"]);
     let (leaf, claims) = validate(signed_metadata, trust_anchors, &options).await?;
 
     let subject = claims.sub.as_deref().context("`signed_metadata` has no `sub`")?;
@@ -225,7 +235,7 @@ async fn validate_credential_signature(
 ) -> anyhow::Result<(X509Certificate, identity_kit::jose::JwtClaims)> {
     // The issuer-signed JWT of an SD-JWT is the part before the first disclosure.
     let issuer_jwt = credential.split('~').next().unwrap_or(credential);
-    let (leaf, claims) = validate(issuer_jwt, trust_anchors, &JwtValidationOptions::new()).await?;
+    let (leaf, claims) = validate(issuer_jwt, trust_anchors, &validation_options()).await?;
     if credential.contains('~') {
         let sd_jwt =
             identity_kit::sd_jwt_vc::SdJwt::parse(credential).map_err(|_| anyhow!("The credential is no SD-JWT"))?;
@@ -697,6 +707,45 @@ mod tests {
             );
             assert!(!is_signed_under_certificate(&token), "{header}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_clock_a_few_seconds_off_is_tolerated_and_a_larger_difference_is_not() {
+        let signer = signer();
+        let anchors = [signer.trust_anchor.clone()];
+        let credential_issuer: Url = "https://example.com".parse().unwrap();
+        let within = CLOCK_LEEWAY.as_secs() as i64 - 5;
+        let beyond = CLOCK_LEEWAY.as_secs() as i64 + 5;
+
+        // Issued, valid from and expiring within the leeway of the wallet's clock.
+        for claims in [
+            json!({ "iat": now() + within }),
+            json!({ "iat": now(), "nbf": now() + within }),
+            json!({ "iat": now() - 3600, "exp": now() - within }),
+        ] {
+            let credential = signer.sign(claims.clone());
+            let result = credential_signer_identity(&credential, &credential_issuer, &anchors).await;
+            assert_eq!(result.unwrap(), example_com(), "{claims}");
+        }
+        let signed_metadata = signer.sign(json!({ "sub": "https://example.com", "iat": now() + within }));
+        let identity = credential_issuer_identity(&signed_metadata, &credential_issuer, &anchors)
+            .await
+            .unwrap();
+        assert_eq!(identity, example_com());
+
+        // Beyond it.
+        for claims in [
+            json!({ "iat": now() + beyond }),
+            json!({ "iat": now(), "nbf": now() + beyond }),
+            json!({ "iat": now() - 3600, "exp": now() - beyond }),
+        ] {
+            let credential = signer.sign(claims.clone());
+            let result = credential_signer_identity(&credential, &credential_issuer, &anchors).await;
+            assert!(result.is_err(), "{claims}");
+        }
+        let signed_metadata = signer.sign(json!({ "sub": "https://example.com", "iat": now() + beyond }));
+        let result = credential_issuer_identity(&signed_metadata, &credential_issuer, &anchors).await;
+        assert!(result.is_err());
     }
 
     #[tokio::test]
