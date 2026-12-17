@@ -1,8 +1,9 @@
 //! The wallet's signing keys, served to identity-kit as a [`KeyStore`].
 //!
-//! [`StrongholdManager::create`] generates one Ed25519 and one P-256 key in the Stronghold vault, under the fixed ids
-//! [`ED25519_KEY_ID`] and [`ES256_KEY_ID`]. Wallets created by earlier versions, through `did_manager`, use the same
-//! vault and ids, so their keys, and the DIDs derived from them, stay the same.
+//! [`StrongholdManager::create`] generates one Ed25519, one P-256 and one ML-DSA-65 key in the Stronghold vault, under
+//! the fixed ids [`ED25519_KEY_ID`], [`ES256_KEY_ID`] and [`ML_DSA_65_KEY_ID`]. Wallets created by earlier versions,
+//! through `did_manager`, use the same vault and ids, so their keys, and the DIDs derived from them, stay the same.
+//! [`StrongholdManager::generate_missing_keys`] adds the ML-DSA-65 key to a wallet created before it existed.
 
 use super::{StrongholdManager, STRONGHOLD_VAULT_PATH};
 use async_trait::async_trait;
@@ -16,7 +17,7 @@ use iota_stronghold::{
 };
 use stronghold_ext::{
     execute_procedure_ext,
-    procs::{self, es256::Es256Procs},
+    procs::{self, es256::Es256Procs, ml_dsa_65::MlDsa65Procs},
 };
 
 /// The id of the wallet's Ed25519 key, which signs with `EdDSA`.
@@ -24,10 +25,15 @@ pub const ED25519_KEY_ID: &str = "ed25519-0";
 /// The id of the wallet's P-256 key, which signs with `ES256`.
 pub const ES256_KEY_ID: &str = "es256-0";
 
+/// The id of the wallet's ML-DSA-65 key (FIPS 204), which signs with `ML-DSA-65` (RFC 9964). The vault holds its
+/// 32-byte seed, which does not record the parameter set: only the id says it is an ML-DSA-65 key.
+pub const ML_DSA_65_KEY_ID: &str = "ml-dsa-65-0";
+
 /// The algorithm of each key in the vault.
-const KEYS: [(&str, JwsAlgorithm); 2] = [
+pub(super) const KEYS: [(&str, JwsAlgorithm); 3] = [
     (ED25519_KEY_ID, JwsAlgorithm::EdDSA),
     (ES256_KEY_ID, JwsAlgorithm::ES256),
+    (ML_DSA_65_KEY_ID, JwsAlgorithm::MlDsa65),
 ];
 
 impl StrongholdManager {
@@ -39,7 +45,7 @@ impl StrongholdManager {
             .ok_or_else(|| KeyStoreError::NotFound(key.clone()))
     }
 
-    fn key_location(key: &KeyId) -> Location {
+    pub(super) fn key_location(key: &KeyId) -> Location {
         Location::generic(
             STRONGHOLD_VAULT_PATH.as_bytes().to_vec(),
             key.as_str().as_bytes().to_vec(),
@@ -80,6 +86,15 @@ impl KeyStore for StrongholdManager {
                     .map_err(backend)?
                     .into();
                 Jwk::from_ed25519_public(&public_key)
+            }
+            JwsAlgorithm::MlDsa65 => {
+                let public_key: Vec<u8> = execute_procedure_ext(
+                    &self.client,
+                    MlDsa65Procs::PublicKey(procs::ml_dsa_65::PublicKey { private_key: location }),
+                )
+                .map_err(backend)?
+                .into();
+                Jwk::from_ml_dsa_public(alg, &public_key)
             }
             _ => {
                 let public_key: Vec<u8> = execute_procedure_ext(
@@ -127,6 +142,15 @@ impl KeyStore for StrongholdManager {
                 })
                 .map(|signature| signature.to_vec())
                 .map_err(backend),
+            JwsAlgorithm::MlDsa65 => execute_procedure_ext(
+                &self.client,
+                MlDsa65Procs::Sign(procs::ml_dsa_65::Sign {
+                    private_key: location,
+                    msg: data.to_vec(),
+                }),
+            )
+            .map(Into::into)
+            .map_err(backend),
             _ => execute_procedure_ext(
                 &self.client,
                 Es256Procs::Sign(procs::es256::Sign {

@@ -3,20 +3,21 @@ use crate::{
     state::credentials::{valid_from, VerifiableCredentialRecord},
 };
 
+use identity_kit::{jose::JwsAlgorithm, keys::KeyId};
 use iota_stronghold::{
     procedures::{GenerateKey, KeyType, StrongholdProcedure},
-    Client, KeyProvider, Location, SnapshotPath, Stronghold,
+    Client, KeyProvider, SnapshotPath, Stronghold,
 };
 use log::{debug, info};
 use stronghold_ext::{
     execute_procedure_ext,
-    procs::{self, es256::Es256Procs},
+    procs::{self, es256::Es256Procs, ml_dsa_65::MlDsa65Procs},
 };
 use uuid::Uuid;
 
 mod key_store;
 
-pub use key_store::{ED25519_KEY_ID, ES256_KEY_ID};
+pub use key_store::{ED25519_KEY_ID, ES256_KEY_ID, ML_DSA_65_KEY_ID};
 
 // This file is where we implement the stronghold library for our app, which is used to store sensitive data.
 // We have to follow the hard-coded values used in `identity.rs` to make our Stronghold compatible.
@@ -50,51 +51,16 @@ impl StrongholdManager {
             .create_client(STRONGHOLD_CLIENT_PATH)
             .expect("cannot create client");
 
-        // Generate ed25519 key
-        {
-            let ed25519_output_location = Location::generic(
-                STRONGHOLD_VAULT_PATH.as_bytes().to_vec(),
-                ED25519_KEY_ID.as_bytes().to_vec(),
-            );
-
-            debug!("ed25519_output_location: {ed25519_output_location:?}");
-
-            client
-                .execute_procedure(StrongholdProcedure::GenerateKey(GenerateKey {
-                    ty: KeyType::Ed25519,
-                    output: ed25519_output_location,
-                }))
-                .expect("failed to generate new private key");
-
-            info!("Successfully generated new private key with type Ed25519");
-        }
-
-        // Generate ES256 Key
-        {
-            let es256_output_location = Location::generic(
-                STRONGHOLD_VAULT_PATH.as_bytes().to_vec(),
-                ES256_KEY_ID.as_bytes().to_vec(),
-            );
-
-            debug!("es256_output_location: {es256_output_location:?}");
-
-            execute_procedure_ext(
-                &client,
-                Es256Procs::GenerateKey(procs::es256::GenerateKey {
-                    output: es256_output_location,
-                }),
-            )
-            .expect("failed to generate new private key");
-
-            info!("Successfully generated new private key with type Es256");
-        }
-
         let stronghold_manager = Self {
             stronghold,
             client,
             key_provider,
             snapshot_path: snapshot_path.clone(),
         };
+
+        for (key, alg) in key_store::KEYS {
+            stronghold_manager.generate_key(key, alg)?;
+        }
 
         stronghold_manager.commit()?;
         Ok(stronghold_manager)
@@ -122,6 +88,51 @@ impl StrongholdManager {
             key_provider,
             snapshot_path,
         })
+    }
+
+    /// Generates the keys a wallet created by an earlier version lacks, such as the ML-DSA-65 key, and commits the
+    /// snapshot when it generated any. Returns the ids of the generated keys. Existing keys are kept as they are.
+    pub fn generate_missing_keys(&self) -> anyhow::Result<Vec<&'static str>> {
+        let mut generated = Vec::new();
+        for (key, alg) in key_store::KEYS {
+            if !self.client.record_exists(&Self::key_location(&KeyId::new(key)))? {
+                self.generate_key(key, alg)?;
+                generated.push(key);
+            }
+        }
+        if !generated.is_empty() {
+            self.commit()?;
+        }
+        Ok(generated)
+    }
+
+    /// Generates a new private key for `alg` in the vault under the id `key`.
+    fn generate_key(&self, key: &str, alg: JwsAlgorithm) -> anyhow::Result<()> {
+        let output = Self::key_location(&KeyId::new(key));
+        match alg {
+            JwsAlgorithm::EdDSA => {
+                self.client
+                    .execute_procedure(StrongholdProcedure::GenerateKey(GenerateKey {
+                        ty: KeyType::Ed25519,
+                        output,
+                    }))?;
+            }
+            JwsAlgorithm::ES256 => {
+                execute_procedure_ext(
+                    &self.client,
+                    Es256Procs::GenerateKey(procs::es256::GenerateKey { output }),
+                )?;
+            }
+            JwsAlgorithm::MlDsa65 => {
+                execute_procedure_ext(
+                    &self.client,
+                    MlDsa65Procs::GenerateKey(procs::ml_dsa_65::GenerateKey { output }),
+                )?;
+            }
+            unsupported => anyhow::bail!("The wallet has no key type for `{unsupported}`"),
+        }
+        info!("Generated new private key `{key}` for {alg}");
+        Ok(())
     }
 
     pub fn commit(&self) -> anyhow::Result<()> {
@@ -228,5 +239,51 @@ mod tests {
 
         let value = stronghold_manager.get(key).unwrap();
         assert!(value.is_none());
+    }
+
+    /// A wallet created before the ML-DSA-65 key existed gets it at its next unlock, and keeps its other keys.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_wallet_without_the_ml_dsa_key_gets_it_and_keeps_its_other_keys() {
+        use identity_kit::keys::KeyStore;
+
+        let path = NamedTempFile::new().unwrap().into_temp_path();
+        *STRONGHOLD.lock().unwrap() = path.as_os_str().into();
+
+        let stronghold_manager = StrongholdManager::create("sup3rSecr3t").unwrap();
+        stronghold_manager
+            .client
+            .vault(STRONGHOLD_VAULT_PATH)
+            .delete_secret(ML_DSA_65_KEY_ID)
+            .unwrap();
+        stronghold_manager.commit().unwrap();
+        let ed25519 = stronghold_manager
+            .public_jwk(&KeyId::new(ED25519_KEY_ID))
+            .await
+            .unwrap();
+        let es256 = stronghold_manager.public_jwk(&KeyId::new(ES256_KEY_ID)).await.unwrap();
+
+        let stronghold_manager = StrongholdManager::load("sup3rSecr3t").unwrap();
+        assert!(!stronghold_manager.exists(&KeyId::new(ML_DSA_65_KEY_ID)).await.unwrap());
+        assert_eq!(stronghold_manager.generate_missing_keys().unwrap(), [ML_DSA_65_KEY_ID]);
+
+        let stronghold_manager = StrongholdManager::load("sup3rSecr3t").unwrap();
+        assert!(stronghold_manager.generate_missing_keys().unwrap().is_empty());
+        let ml_dsa = stronghold_manager
+            .public_jwk(&KeyId::new(ML_DSA_65_KEY_ID))
+            .await
+            .unwrap();
+        assert_eq!((ml_dsa.kty(), ml_dsa.alg()), ("AKP", Some("ML-DSA-65")));
+        assert_eq!(
+            stronghold_manager
+                .public_jwk(&KeyId::new(ED25519_KEY_ID))
+                .await
+                .unwrap(),
+            ed25519
+        );
+        assert_eq!(
+            stronghold_manager.public_jwk(&KeyId::new(ES256_KEY_ID)).await.unwrap(),
+            es256
+        );
     }
 }

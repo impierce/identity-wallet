@@ -440,7 +440,7 @@ Developer mode only. Shows the DID methods of the wallet and sets the preferred 
 
 `/me/settings/app/keys` in `unime/src/routes/(app)/me/settings/app/keys/+page.svelte`
 
-Developer mode only. Shows the keys of the wallet and sets the preferred key type.
+Developer mode only. Shows the keys of the wallet, which signing algorithms are enabled, and sets the preferred key type.
 
 - **Title:** "Manage keys"
 - **Opens:** [App settings](#app-settings)
