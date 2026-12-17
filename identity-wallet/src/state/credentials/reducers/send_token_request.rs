@@ -1,4 +1,5 @@
 use crate::identity::{Identity, Proof, ProofMethod};
+use crate::state::credentials::authorization_server::select_authorization_server;
 use crate::{
     error::AppError::{self, *},
     persistence::{hash, persist_asset},
@@ -159,8 +160,8 @@ async fn redeem_code_for_credentials(state: AppState, action: Action) -> Result<
                 .map_err(GetCredentialIssuerMetadataError)?;
         let credential_issuer_url = credential_issuer.url();
 
-        // Check that the specified authorization servers are listed in the Credential Issuer Metadata's `authorization_servers` parameter.
-        let specified_authorization_server = &credential_offer.grants.as_ref().and_then(|grants| {
+        // The authorization server the offer names for its grant, if any.
+        let specified_authorization_server = credential_offer.grants.as_ref().and_then(|grants| {
             if is_pre_authorized {
                 grants
                     .pre_authorized_code
@@ -174,28 +175,14 @@ async fn redeem_code_for_credentials(state: AppState, action: Action) -> Result<
             }
         });
 
-        if let Some(specified_authorization_server) = specified_authorization_server {
-            if !credential_issuer_metadata.authorization_servers.is_empty()
-                && !credential_issuer_metadata
-                    .authorization_servers
-                    .contains(specified_authorization_server)
-            {
-                return Err(AppError::UntrustedError(format!(
-                        "The specified authorization server {specified_authorization_server} is not listed in the credential issuer metadata."
-                    )));
-            }
-        }
-
-        // Extract the authorization server selection from the authorization_server parameter in the grant types.
-        let authorization_server_url = specified_authorization_server
-            .or_else(|| {
-                // If no authorization server is specified, fall back to the authorization_servers in the credential issuer metadata.
-                // TODO: Users should be able to select their preferred authorization server.
-                credential_issuer_metadata.authorization_servers.first()
-            })
-            .cloned()
-            // Fall back to credential issuer url if no authorization server is specified.
-            .unwrap_or(credential_issuer_url.clone());
+        // The authorization server named by the offer must be one of the issuer metadata's, or the credential issuer
+        // itself when the metadata names none.
+        // TODO: Users should be able to select their preferred authorization server.
+        let authorization_server_url = select_authorization_server(
+            specified_authorization_server,
+            &credential_issuer_metadata,
+            &credential_issuer_url,
+        )?;
 
         // Get the authorization server metadata.
         let authorization_server_metadata = get_authorization_server_metadata(&authorization_server_url)
@@ -1255,6 +1242,33 @@ mod issuance_tests {
             lines.join("\n")
         );
         (sd_jwt, trust_anchor)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_offer_cannot_send_its_code_to_an_authorization_server_of_its_own_choosing() {
+        // The issuer metadata names no authorization server, so the issuer is its own; the offer names another.
+        let issuer = TestIssuer::new().await;
+        let server = mount_issuer(&issuer.sd_jwt(&issuer.did, &issuer.kid).await).await;
+        let managers = test_managers().await;
+
+        let mut state = accepted_offer(AppState::default(), managers.clone(), &server, None);
+        let Some(ActiveFlow::Oid4vciOffer { credential_offer, .. }) = state.core_utils.active_flow.as_mut() else {
+            unreachable!()
+        };
+        **credential_offer = serde_json::from_value(json!({
+            "credential_issuer": server.uri(),
+            "credential_configuration_ids": [CONFIGURATION_ID],
+            "grants": { "urn:ietf:params:oauth:grant-type:pre-authorized_code": {
+                "pre-authorized_code": "code",
+                "authorization_server": "https://attacker.example"
+            } }
+        }))
+        .unwrap();
+        let error = send_token_request(state, code_received()).await.unwrap_err();
+
+        assert!(matches!(error, AppError::UntrustedError(_)), "{error:?}");
+        assert_eq!(stored_credentials(&managers).await, 0);
     }
 
     #[tokio::test]
