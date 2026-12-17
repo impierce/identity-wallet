@@ -140,13 +140,9 @@ impl StrongholdManager {
         // TODO: security: weaker encryption?
         engine::snapshot::try_set_encrypt_work_factor(10)?;
 
+        self.stronghold.write_client(STRONGHOLD_CLIENT_PATH)?;
         self.stronghold
-            .write_client(STRONGHOLD_CLIENT_PATH)
-            .expect("store client state into snapshot state failed");
-
-        self.stronghold
-            .commit_with_keyprovider(&self.snapshot_path, &self.key_provider)
-            .expect("stronghold could not commit");
+            .commit_with_keyprovider(&self.snapshot_path, &self.key_provider)?;
 
         Ok(())
     }
