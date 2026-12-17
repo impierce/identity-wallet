@@ -334,7 +334,7 @@ pub async fn update_history_and_connections(
     history: &mut Vec<HistoryEvent>,
 ) -> Result<(), AppError> {
     let client_metadata = &pending_connection_data.client_metadata;
-    let previously_connected = connections.position_of(client_metadata).is_some();
+    let previously_connected = connections.find(client_metadata).is_some();
     let connection = connections.update_last_interaction_or_insert_new(pending_connection_data)?;
     connection.last_shared_credentials.extend(last_shared);
 
@@ -726,16 +726,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sharing_with_a_federation_verifier_records_a_connection_without_did() {
+    async fn sharing_with_a_federation_verifier_records_a_connection_keyed_by_its_entity_id() {
         let pending_connection_data = PendingConnectionData {
             client_metadata: crate::state::user_prompt::ClientMetadata {
                 client_name: "Federated Verifier".to_string(),
                 logo_uri: None,
                 connection_url: "https://verifier.example".to_string(),
                 redirect_uri: Some("https://verifier.example/response".to_string()),
-                client_id: None,
+                proofs: vec![crate::identity::Proof::new(
+                    crate::identity::Identity::EntityId("https://verifier.example".to_string()),
+                    crate::identity::ProofMethod::EntityConfiguration,
+                )],
                 entity_id: Some("https://verifier.example".to_string()),
-                identified_by_entity_id: true,
             },
             domain_validation: None,
             linked_verifiable_presentations: None,
@@ -751,7 +753,10 @@ mod tests {
         }
 
         assert_eq!(connections.0.len(), 1);
-        assert_eq!(connections.0[0].did, None);
+        assert_eq!(
+            connections.0[0].key,
+            crate::identity::ConnectionKey::EntityId("https://verifier.example".to_string())
+        );
         let event_types: Vec<_> = history.iter().map(|event| event.event_type.clone()).collect();
         assert_eq!(
             event_types,

@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod authorization_server;
 pub mod credential_query_matching;
 pub mod issuer_signature;
 pub mod reducers;

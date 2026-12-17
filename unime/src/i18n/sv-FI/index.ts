@@ -438,8 +438,7 @@ const sv_FI = {
     },
     DETAILS: {
       TITLE: 'Anslutningsdetaljer',
-      DID: 'DID',
-      ENTITY_ID: 'Entitetsidentifierare',
+      IDENTITY: 'Identitet',
       VIEW_ON_EXPLORER: 'Visa i utforskaren',
     },
   },

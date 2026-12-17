@@ -342,6 +342,10 @@ A debug build trusts the CA certificates in the PEM file `UNIME_EXTRA_CA_CERTS` 
 `webpki-roots`, for local test servers with a test CA (`docs/debugging.md`). The code is behind
 `#[cfg(debug_assertions)]`: keep it out of release builds.
 
+A debug build also adds the CA certificates in the PEM file `UNIME_TRUST_ANCHORS` names to the trust anchors of X.509
+identities (`AppState::x509_trust_anchors`, `docs/debugging.md`), without storing them. The code is behind
+`#[cfg(debug_assertions)]`: keep it out of release builds.
+
 Release builds log at INFO; DEBUG is only available in debug builds. In debug builds, state updates are written to
 `debug/state.json` by default. Set `LOG_STATE_UPDATES_TO_CONSOLE=true` in `unime/.env` to print them instead. The
 `debug/`, `.env`, build output, coverage, `out/`, `node_modules/`, and `target/` paths are local artifacts and must not
