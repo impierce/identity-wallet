@@ -362,14 +362,19 @@ async fn redeem_code_for_credentials(state: AppState, action: Action) -> Result<
                     let credential_jws = credential.as_str().ok_or(AppError::UntrustedError(
                         "The credential of an issuer verified with a certificate is not signed under it".to_string(),
                     ))?;
-                    crate::x509::validate_credential(credential_jws, identity, &trust_anchors)
-                        .await
-                        .map_err(|err| {
-                            warn!("The credential is not signed under the issuer's certificate: {err:#}");
-                            AppError::UntrustedError(format!(
-                                "The credential's signature does not verify its issuer: {err}"
-                            ))
-                        })?;
+                    crate::x509::validate_credential(
+                        credential_jws,
+                        &credential_configuration.credential_format.format(),
+                        identity,
+                        &trust_anchors,
+                    )
+                    .await
+                    .map_err(|err| {
+                        warn!("The credential is not signed under the issuer's certificate: {err:#}");
+                        AppError::UntrustedError(format!(
+                            "The credential's signature does not verify its issuer: {err}"
+                        ))
+                    })?;
                     None
                 }
                 // Only a verifier is verified with its Entity Configuration (ADR 0007).
@@ -388,6 +393,7 @@ async fn redeem_code_for_credentials(state: AppState, action: Action) -> Result<
                     let credential_jws = credential.as_str().unwrap_or_default();
                     match crate::x509::credential_signer_identity(
                         credential_jws,
+                        &credential_configuration.credential_format.format(),
                         &credential_issuer_url,
                         &trust_anchors,
                     )

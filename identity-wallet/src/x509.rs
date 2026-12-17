@@ -8,6 +8,7 @@ use identity_kit::{
     resolver::{JwtValidationOptions, JwtValidator, KeyReference, X509Certificate, X509Resolver},
 };
 use log::warn;
+use oid4vci::credential_format_profiles::CredentialFormats;
 use oid4vci::credential_issuer::credential_issuer_metadata::CredentialIssuerMetadata;
 use serde_json::{Map, Value};
 use url::Url;
@@ -162,18 +163,19 @@ async fn verify_signed_metadata(
     Ok((identity_of(&leaf, credential_issuer)?, claims))
 }
 
-/// Checks that `credential`, a JWT or the issuer-signed JWT of an SD-JWT, is signed under an `x5c` chain that
+/// Checks that `credential`, a JWT or an SD-JWT as its configured `format` says, is signed under an `x5c` chain that
 /// validates against `trust_anchors` and whose leaf certificate certifies `identity`, the X.509 identity of the
 /// issuer's connection.
 pub async fn validate_credential(
     credential: &str,
+    format: &CredentialFormats,
     identity: &Identity,
     trust_anchors: &[String],
 ) -> anyhow::Result<()> {
     let Identity::X509 { dns_name } = identity else {
         bail!("The issuer's identity is not verified with an X.509 certificate");
     };
-    let (leaf, _) = validate_credential_signature(credential, trust_anchors).await?;
+    let (leaf, _) = validate_credential_signature(credential, format, trust_anchors).await?;
     if !has_dns_name(&leaf, dns_name) {
         bail!("The credential is signed by a certificate of another party");
     }
@@ -223,13 +225,14 @@ pub fn names_did_key(credential: &str) -> bool {
 /// of a certified host could hand out a credential that host signed for someone else, and be shown as that host.
 pub async fn credential_signer_identity(
     credential: &str,
+    format: &CredentialFormats,
     credential_issuer: &Url,
     trust_anchors: &[String],
 ) -> anyhow::Result<Identity> {
     if trust_anchors.is_empty() {
         bail!("The credential is signed under a certificate, but UniMe trusts no certificate authority");
     }
-    let (leaf, claims) = validate_credential_signature(credential, trust_anchors).await?;
+    let (leaf, claims) = validate_credential_signature(credential, format, trust_anchors).await?;
     match claims.iss.as_deref() {
         Some(iss) => {
             if Url::parse(iss).ok().as_ref() != Some(credential_issuer) {
@@ -248,18 +251,28 @@ pub async fn credential_signer_identity(
     identity_of(&leaf, credential_issuer)
 }
 
-/// Validates the issuer signature of `credential`, a JWT or an SD-JWT, under the `x5c` chain of its header against
+/// Validates the issuer signature of `credential`, a `jwt_vc_json` JWT or an SD-JWT as its configured `format` says
+/// (the format, not the string, decides, as on the DID path), under the `x5c` chain of its header against
 /// `trust_anchors`, and that every disclosure of an SD-JWT matches a digest of the signed payload. Returns the leaf and
 /// the claims of the issuer-signed JWT.
 ///
 /// The SD-JWT errors are reported with a fixed reason: identity-kit's own name the disclosure, a claim value (ADR 0003).
 async fn validate_credential_signature(
     credential: &str,
+    format: &CredentialFormats,
     trust_anchors: &[String],
 ) -> anyhow::Result<(X509Certificate, identity_kit::jose::JwtClaims)> {
-    // The issuer-signed JWT of an SD-JWT is the part before the first disclosure.
-    let issuer_jwt = credential.split('~').next().unwrap_or(credential);
-    let is_sd_jwt = credential.contains('~');
+    let is_sd_jwt = match format {
+        CredentialFormats::DcSdJwt(()) | CredentialFormats::VcSdJwt(()) => true,
+        CredentialFormats::JwtVcJson(()) => false,
+        _ => bail!("The issuer signature of a credential in this format cannot be verified"),
+    };
+    // The issuer-signed JWT of an SD-JWT is the part before the first disclosure; a JWT is all of it.
+    let issuer_jwt = if is_sd_jwt {
+        credential.split('~').next().unwrap_or(credential)
+    } else {
+        credential
+    };
     let (leaf, claims) = validate(issuer_jwt, trust_anchors, &credential_validation_options()).await?;
     check_credential_times(&claims, is_sd_jwt)?;
     if is_sd_jwt {
@@ -440,6 +453,15 @@ mod tests {
 
     fn now() -> i64 {
         chrono::Utc::now().timestamp()
+    }
+
+    /// The format a credential of these tests is configured with: an SD-JWT when it has a `~`, `jwt_vc_json` otherwise.
+    fn format_of(credential: &str) -> CredentialFormats {
+        if credential.contains('~') {
+            CredentialFormats::VcSdJwt(())
+        } else {
+            CredentialFormats::JwtVcJson(())
+        }
     }
 
     fn example_com() -> Identity {
@@ -652,26 +674,48 @@ mod tests {
         let anchors = [signer.trust_anchor.clone()];
         let credential = signer.sign(json!({ "iss": "https://example.com", "iat": now(), "vc": {} }));
 
-        validate_credential(&credential, &example_com(), &anchors)
+        validate_credential(&credential, &format_of(&credential), &example_com(), &anchors)
             .await
             .unwrap();
 
         // An SD-JWT: the issuer-signed JWT, then disclosures, each matching a digest of the signed payload.
         let (sd_jwt, forged) = sd_jwt(&signer);
-        validate_credential(&sd_jwt, &example_com(), &anchors).await.unwrap();
+        validate_credential(&sd_jwt, &format_of(&sd_jwt), &example_com(), &anchors)
+            .await
+            .unwrap();
         // A disclosure that no digest of the signed payload covers.
-        assert!(validate_credential(&forged, &example_com(), &anchors).await.is_err());
+        assert!(
+            validate_credential(&forged, &format_of(&forged), &example_com(), &anchors)
+                .await
+                .is_err()
+        );
 
         // Another X.509 identity, a DID identity, no trust anchors, or no chain at all.
         let other = Identity::X509 {
             dns_name: "other.example".to_owned(),
         };
-        assert!(validate_credential(&credential, &other, &anchors).await.is_err());
+        assert!(
+            validate_credential(&credential, &format_of(&credential), &other, &anchors)
+                .await
+                .is_err()
+        );
         let did = Identity::did("did:web:example.com").unwrap();
-        assert!(validate_credential(&credential, &did, &anchors).await.is_err());
-        assert!(validate_credential(&credential, &example_com(), &[]).await.is_err());
+        assert!(
+            validate_credential(&credential, &format_of(&credential), &did, &anchors)
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_credential(&credential, &format_of(&credential), &example_com(), &[])
+                .await
+                .is_err()
+        );
         let unsigned = encode(&Header::new(Algorithm::ES256), &json!({ "iat": now() }), &signer.key).unwrap();
-        assert!(validate_credential(&unsigned, &example_com(), &anchors).await.is_err());
+        assert!(
+            validate_credential(&unsigned, &format_of(&unsigned), &example_com(), &anchors)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -679,7 +723,7 @@ mod tests {
         let signer = signer();
         let anchors = [signer.trust_anchor.clone()];
         let (_, forged) = sd_jwt(&signer);
-        let error = validate_credential(&forged, &example_com(), &anchors)
+        let error = validate_credential(&forged, &format_of(&forged), &example_com(), &anchors)
             .await
             .unwrap_err()
             .to_string();
@@ -779,9 +823,10 @@ mod tests {
             json!({ "iat": now() - 2 * a_year, "exp": now() - a_year }),
         ] {
             let credential = format!("{}~", signer.sign(claims.clone()));
-            let result = credential_signer_identity(&credential, &credential_issuer, &anchors).await;
+            let result =
+                credential_signer_identity(&credential, &format_of(&credential), &credential_issuer, &anchors).await;
             assert_eq!(result.unwrap(), example_com(), "{claims}");
-            validate_credential(&credential, &example_com(), &anchors)
+            validate_credential(&credential, &format_of(&credential), &example_com(), &anchors)
                 .await
                 .unwrap_or_else(|error| panic!("{claims}: {error:#}"));
         }
@@ -794,14 +839,45 @@ mod tests {
             json!({ "iat": now() - 3600, "exp": now() - within }),
         ] {
             let credential = signer.sign(claims.clone());
-            let result = credential_signer_identity(&credential, &credential_issuer, &anchors).await;
+            let result =
+                credential_signer_identity(&credential, &format_of(&credential), &credential_issuer, &anchors).await;
             assert_eq!(result.unwrap(), example_com(), "{claims}");
         }
         let expired = signer.sign(json!({ "iat": now() - 3600, "exp": now() - beyond }));
-        assert!(credential_signer_identity(&expired, &credential_issuer, &anchors)
-            .await
-            .is_err());
-        assert!(validate_credential(&expired, &example_com(), &anchors).await.is_err());
+        assert!(
+            credential_signer_identity(&expired, &format_of(&expired), &credential_issuer, &anchors)
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_credential(&expired, &format_of(&expired), &example_com(), &anchors)
+                .await
+                .is_err()
+        );
+
+        // The configured format decides, not a `~` in the string: a `jwt_vc_json` credential with one appended is no
+        // SD-JWT, and is refused as on the DID path, expired or not; an SD-JWT without one is no SD-JWT either.
+        let jwt_vc_json = CredentialFormats::JwtVcJson(());
+        let sd_jwt = CredentialFormats::VcSdJwt(());
+        let valid = signer.sign(json!({ "iat": now() }));
+        for credential in [format!("{expired}~"), format!("{valid}~")] {
+            let result = credential_signer_identity(&credential, &jwt_vc_json, &credential_issuer, &anchors).await;
+            assert!(result.is_err(), "{credential}");
+            assert!(validate_credential(&credential, &jwt_vc_json, &example_com(), &anchors)
+                .await
+                .is_err());
+        }
+        assert!(
+            credential_signer_identity(&valid, &sd_jwt, &credential_issuer, &anchors)
+                .await
+                .is_err()
+        );
+        let mso_mdoc = CredentialFormats::MsoMdoc(());
+        assert!(
+            credential_signer_identity(&valid, &mso_mdoc, &credential_issuer, &anchors)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -815,18 +891,20 @@ mod tests {
 
         // With the credential issuer as `iss`.
         let with_iss = signer.sign(json!({ "iss": "https://example.com/issuer", "iat": now() }));
-        let identity = credential_signer_identity(&with_iss, &credential_issuer, &anchors)
+        let identity = credential_signer_identity(&with_iss, &format_of(&with_iss), &credential_issuer, &anchors)
             .await
             .unwrap();
         assert_eq!(identity, example_com());
-        let identity = credential_signer_identity(&sd_jwt, &origin, &anchors).await.unwrap();
+        let identity = credential_signer_identity(&sd_jwt, &format_of(&sd_jwt), &origin, &anchors)
+            .await
+            .unwrap();
         assert_eq!(identity, example_com());
 
         // Without an `iss`, only for a credential issuer at the origin of its host.
         let without_iss = signer.sign(json!({ "iat": now(), "vct": "urn:example" }));
         for origin in ["https://example.com", "https://example.com/"] {
             let origin: Url = origin.parse().unwrap();
-            let identity = credential_signer_identity(&without_iss, &origin, &anchors)
+            let identity = credential_signer_identity(&without_iss, &format_of(&without_iss), &origin, &anchors)
                 .await
                 .unwrap();
             assert_eq!(identity, example_com());
@@ -837,7 +915,8 @@ mod tests {
             "https://example.com/?tenant=a",
         ] {
             let not_origin: Url = not_origin.parse().unwrap();
-            let result = credential_signer_identity(&without_iss, &not_origin, &anchors).await;
+            let result =
+                credential_signer_identity(&without_iss, &format_of(&without_iss), &not_origin, &anchors).await;
             assert!(result.is_err(), "{not_origin}");
         }
 
@@ -849,32 +928,49 @@ mod tests {
             "https://example.com",
         ] {
             let replayed = signer.sign(json!({ "iss": other, "iat": now() }));
-            let result = credential_signer_identity(&replayed, &credential_issuer, &anchors).await;
+            let result =
+                credential_signer_identity(&replayed, &format_of(&replayed), &credential_issuer, &anchors).await;
             assert!(result.is_err(), "{other}");
         }
 
         // No trust anchor, a disclosure the payload does not cover, another host, a URL that is not `https`, an `iss`
         // the leaf does not name, or no chain at all.
-        assert!(credential_signer_identity(&sd_jwt, &origin, &[]).await.is_err());
-        assert!(credential_signer_identity(&forged, &origin, &anchors).await.is_err());
+        assert!(credential_signer_identity(&sd_jwt, &format_of(&sd_jwt), &origin, &[])
+            .await
+            .is_err());
+        assert!(
+            credential_signer_identity(&forged, &format_of(&forged), &origin, &anchors)
+                .await
+                .is_err()
+        );
         for other in [
             "https://other.example",
             "http://example.com",
             "https://example.com.evil.example",
         ] {
             let other: Url = other.parse().unwrap();
-            let result = credential_signer_identity(&without_iss, &other, &anchors).await;
+            let result = credential_signer_identity(&without_iss, &format_of(&without_iss), &other, &anchors).await;
             assert!(result.is_err(), "{other}");
         }
         let other_iss = signer.sign(json!({ "iss": "https://other.example", "iat": now() }));
         let other_iss_issuer: Url = "https://other.example".parse().unwrap();
-        assert!(credential_signer_identity(&other_iss, &other_iss_issuer, &anchors)
-            .await
-            .is_err());
+        assert!(
+            credential_signer_identity(&other_iss, &format_of(&other_iss), &other_iss_issuer, &anchors)
+                .await
+                .is_err()
+        );
         let did_iss = signer.sign(json!({ "iss": "did:web:example.com", "iat": now() }));
-        assert!(credential_signer_identity(&did_iss, &origin, &anchors).await.is_err());
+        assert!(
+            credential_signer_identity(&did_iss, &format_of(&did_iss), &origin, &anchors)
+                .await
+                .is_err()
+        );
         let unsigned = encode(&Header::new(Algorithm::ES256), &json!({ "iat": now() }), &signer.key).unwrap();
-        assert!(credential_signer_identity(&unsigned, &origin, &anchors).await.is_err());
+        assert!(
+            credential_signer_identity(&unsigned, &format_of(&unsigned), &origin, &anchors)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -883,10 +979,13 @@ mod tests {
         let credential_issuer: Url = "https://example.com".parse().unwrap();
         let credential = signer.sign(json!({ "iat": now() }));
         let other_anchor = include_str!("state/core_utils/debug_trust_anchors_test_ca.pem").to_owned();
-        assert!(
-            credential_signer_identity(&credential, &credential_issuer, &[other_anchor])
-                .await
-                .is_err()
-        );
+        assert!(credential_signer_identity(
+            &credential,
+            &format_of(&credential),
+            &credential_issuer,
+            &[other_anchor]
+        )
+        .await
+        .is_err());
     }
 }
