@@ -6,6 +6,10 @@ updates:
       interval: "monthly"
     ignore:
       - dependency-name: "@tauri-apps/*"
+      # `typescript` stays on TS 6 for the tools that need its JS API; TS 7 is the
+      # `@typescript/native` alias, which Dependabot skips: bump it by hand.
+      - dependency-name: "typescript"
+        versions: [">=7"]
     rebase-strategy: "disabled"
     open-pull-requests-limit: 10
   - package-ecosystem: "github-actions"
