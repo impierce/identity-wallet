@@ -106,7 +106,11 @@ the one that cannot be:
      the `credential_issuer` URL; without `iss` the `credential_issuer` URL must be an origin (no path, port or query),
      so a credential of one tenant or port of a host cannot vouch for another. The issuer then gets a
      `credential_certificate` proof of that DNS name. When one credential fails, nothing is stored, unless its `kid`
-     names a DID key: then it is verified with the DID as below. Most HAIP issuers publish no `signed_metadata` (the
+     names a DID key: then it is verified with the DID as below. The chain is validated at the wallet's clock; the
+     credential's own `exp`, `nbf` and `iat` are judged as for a DID-signed credential of its format: an SD-JWT is
+     stored whatever they say and shown as expired or not yet valid, a `jwt_vc_json` credential is refused once its
+     `exp` has passed by more than 60 seconds. Signed metadata is refused when its times miss the wallet's clock by more
+     than 60 seconds. Most HAIP issuers publish no `signed_metadata` (the
      Findynet demo's Authbound and Paradym issuers, 17 Dec 2026), so this is how they are verified;
    - otherwise, also without trust anchors, it is bound to the DID that signs its credential with a
      `credential_signature` proof ([ADR 0005](0005-unverified-oid4vci-issuers.md)). A credential with an `x5c` chain

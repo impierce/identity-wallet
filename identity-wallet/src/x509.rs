@@ -22,6 +22,30 @@ fn validation_options() -> JwtValidationOptions {
     JwtValidationOptions::new().with_leeway(CLOCK_LEEWAY)
 }
 
+/// The options a credential signed under an `x5c` chain is validated with: its `exp`, `nbf` and `iat` are judged as on
+/// the DID path ([`check_credential_times`]), not here. identity-kit has no switch for its checks of them, so the
+/// largest leeway stands in for one: it lets every time pass but an `exp` before about 292 billion years ago. The chain
+/// is still validated at the wallet's clock, which the leeway does not touch.
+fn credential_validation_options() -> JwtValidationOptions {
+    JwtValidationOptions::new().with_leeway(std::time::Duration::MAX)
+}
+
+/// Checks the times of a credential with `claims` as a DID-signed credential of its format is checked (ADR 0004): an
+/// SD-JWT not at all, its validity is shown, not enforced, when it is stored; a `jwt_vc_json` credential is refused once
+/// its `exp` has passed by more than [`CLOCK_LEEWAY`], as `jsonwebtoken`'s default validation refuses it, and its
+/// `nbf` and `iat` are not checked.
+fn check_credential_times(claims: &identity_kit::jose::JwtClaims, is_sd_jwt: bool) -> anyhow::Result<()> {
+    if is_sd_jwt {
+        return Ok(());
+    }
+    let now = chrono::Utc::now().timestamp();
+    let leeway = CLOCK_LEEWAY.as_secs() as i64;
+    if claims.exp.is_some_and(|expired_at| expired_at < now - leeway) {
+        bail!("The credential has expired");
+    }
+    Ok(())
+}
+
 /// A resolver that validates `x5c` chains against `trust_anchors`, CA certificates in PEM.
 fn resolver(trust_anchors: &[String]) -> anyhow::Result<X509Resolver> {
     X509Resolver::from_pem(&trust_anchors.join("\n")).context("Invalid trust anchor")
@@ -235,8 +259,10 @@ async fn validate_credential_signature(
 ) -> anyhow::Result<(X509Certificate, identity_kit::jose::JwtClaims)> {
     // The issuer-signed JWT of an SD-JWT is the part before the first disclosure.
     let issuer_jwt = credential.split('~').next().unwrap_or(credential);
-    let (leaf, claims) = validate(issuer_jwt, trust_anchors, &validation_options()).await?;
-    if credential.contains('~') {
+    let is_sd_jwt = credential.contains('~');
+    let (leaf, claims) = validate(issuer_jwt, trust_anchors, &credential_validation_options()).await?;
+    check_credential_times(&claims, is_sd_jwt)?;
+    if is_sd_jwt {
         let sd_jwt =
             identity_kit::sd_jwt_vc::SdJwt::parse(credential).map_err(|_| anyhow!("The credential is no SD-JWT"))?;
         sd_jwt
@@ -710,42 +736,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_clock_a_few_seconds_off_is_tolerated_and_a_larger_difference_is_not() {
+    async fn signed_metadata_tolerates_a_clock_a_few_seconds_off_and_no_more() {
         let signer = signer();
         let anchors = [signer.trust_anchor.clone()];
         let credential_issuer: Url = "https://example.com".parse().unwrap();
         let within = CLOCK_LEEWAY.as_secs() as i64 - 5;
         let beyond = CLOCK_LEEWAY.as_secs() as i64 + 5;
 
-        // Issued, valid from and expiring within the leeway of the wallet's clock.
         for claims in [
-            json!({ "iat": now() + within }),
-            json!({ "iat": now(), "nbf": now() + within }),
+            json!({ "sub": "https://example.com", "iat": now() + within }),
+            json!({ "sub": "https://example.com", "iat": now(), "nbf": now() + within }),
+            json!({ "sub": "https://example.com", "iat": now() - 3600, "exp": now() - within }),
+        ] {
+            let signed_metadata = signer.sign(claims.clone());
+            let result = credential_issuer_identity(&signed_metadata, &credential_issuer, &anchors).await;
+            assert_eq!(result.unwrap(), example_com(), "{claims}");
+        }
+        for claims in [
+            json!({ "sub": "https://example.com", "iat": now() + beyond }),
+            json!({ "sub": "https://example.com", "iat": now(), "nbf": now() + beyond }),
+            json!({ "sub": "https://example.com", "iat": now() - 3600, "exp": now() - beyond }),
+        ] {
+            let signed_metadata = signer.sign(claims.clone());
+            let result = credential_issuer_identity(&signed_metadata, &credential_issuer, &anchors).await;
+            assert!(result.is_err(), "{claims}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_credential_is_held_to_the_times_a_did_signed_credential_of_its_format_is() {
+        let signer = signer();
+        let anchors = [signer.trust_anchor.clone()];
+        let credential_issuer: Url = "https://example.com".parse().unwrap();
+        let within = CLOCK_LEEWAY.as_secs() as i64 - 5;
+        let beyond = CLOCK_LEEWAY.as_secs() as i64 + 5;
+        let a_year = 365 * 24 * 3600;
+
+        // An SD-JWT is stored whatever its times; the wallet shows its validity.
+        for claims in [
+            json!({ "iat": now() + a_year }),
+            json!({ "iat": now(), "nbf": now() + a_year }),
+            json!({ "iat": now() - 2 * a_year, "exp": now() - a_year }),
+        ] {
+            let credential = format!("{}~", signer.sign(claims.clone()));
+            let result = credential_signer_identity(&credential, &credential_issuer, &anchors).await;
+            assert_eq!(result.unwrap(), example_com(), "{claims}");
+            validate_credential(&credential, &example_com(), &anchors)
+                .await
+                .unwrap_or_else(|error| panic!("{claims}: {error:#}"));
+        }
+
+        // A `jwt_vc_json` credential is refused once expired beyond the leeway, as `jsonwebtoken` refuses it on the DID
+        // path, and its `nbf` and `iat` are not checked.
+        for claims in [
+            json!({ "iat": now() + a_year }),
+            json!({ "iat": now(), "nbf": now() + a_year }),
             json!({ "iat": now() - 3600, "exp": now() - within }),
         ] {
             let credential = signer.sign(claims.clone());
             let result = credential_signer_identity(&credential, &credential_issuer, &anchors).await;
             assert_eq!(result.unwrap(), example_com(), "{claims}");
         }
-        let signed_metadata = signer.sign(json!({ "sub": "https://example.com", "iat": now() + within }));
-        let identity = credential_issuer_identity(&signed_metadata, &credential_issuer, &anchors)
+        let expired = signer.sign(json!({ "iat": now() - 3600, "exp": now() - beyond }));
+        assert!(credential_signer_identity(&expired, &credential_issuer, &anchors)
             .await
-            .unwrap();
-        assert_eq!(identity, example_com());
-
-        // Beyond it.
-        for claims in [
-            json!({ "iat": now() + beyond }),
-            json!({ "iat": now(), "nbf": now() + beyond }),
-            json!({ "iat": now() - 3600, "exp": now() - beyond }),
-        ] {
-            let credential = signer.sign(claims.clone());
-            let result = credential_signer_identity(&credential, &credential_issuer, &anchors).await;
-            assert!(result.is_err(), "{claims}");
-        }
-        let signed_metadata = signer.sign(json!({ "sub": "https://example.com", "iat": now() + beyond }));
-        let result = credential_issuer_identity(&signed_metadata, &credential_issuer, &anchors).await;
-        assert!(result.is_err());
+            .is_err());
+        assert!(validate_credential(&expired, &example_com(), &anchors).await.is_err());
     }
 
     #[tokio::test]
