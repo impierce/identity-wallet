@@ -46,10 +46,10 @@ UNIME_EXTRA_CA_CERTS=/absolute/path/to/test-ca.pem pnpm tauri dev
 
 ## Trusting a test PKI for X.509 identities
 
-Issuers and verifiers identified by an `x5c` certificate chain are verified against `AppState::trust_anchors`
-([ADR 0004](adr/0004-identities-verified-with-did-or-x509.md)), which a profile reset empties. A debug build adds the CA
-certificates of the PEM file `UNIME_TRUST_ANCHORS` names to them, for a test PKI such as the one a self-hosted
-conformance suite signs its requests under:
+Issuers identified by an `x5c` certificate chain, through their `signed_metadata` or the certificate of their
+credentials, are verified against `AppState::trust_anchors` ([ADR 0004](adr/0004-identities-verified-with-did-or-x509.md)),
+which a profile reset empties. A debug build adds the CA certificates of the PEM file `UNIME_TRUST_ANCHORS` names to
+them, for a test PKI of a local issuer:
 
 ```sh
 UNIME_TRUST_ANCHORS=/absolute/path/to/test-root.pem pnpm tauri dev
@@ -62,6 +62,8 @@ UNIME_TRUST_ANCHORS=/absolute/path/to/test-root.pem pnpm tauri dev
   among them, is left out, and the log says how many.
 - UniMe reads the file once and logs a warning with the number of anchors it gives, or an error without naming the file.
 - Release builds do not contain this.
+- Verifiers with an `x509_san_dns:` or `x509_hash:` Client Identifier are still refused, with or without anchors:
+  their requests are verified once openid4vc can.
 
 ## Authorization without the browser
 
