@@ -47,14 +47,15 @@ Federation Entity Identifier, written `openid_federation:<Entity Identifier>` (t
 certificates are renewed and re-keyed while the name stays, and the name is what a trust anchor's name constraints
 cover.
 
-| Method                    | Identity                 | Verified by                                                                     | Key                      |
-| ------------------------- | ------------------------ | ------------------------------------------------------------------------------- | ------------------------ |
-| `well_known_did_document` | DID                      | its DID document, served at `/.well-known/did.json` of the party's DNS name     | DNS name                 |
-| `signed_metadata`         | DNS name                 | `signed_metadata` under an `x5c` chain that validates against a trust anchor    | DNS name                 |
-| `signed_request`          | DID                      | a SIOPv2 or OpenID4VP request signed with a key of the DID                      | DID                      |
-| `entity_configuration`    | Entity Identifier        | an OpenID4VP request signed with a key of its Entity Configuration (ADR 0007)   | Entity Identifier        |
-| `credential_signature`    | DID                      | nothing: the DID that signs the credentials of an issuer not verified otherwise | DNS name                 |
-| `migrated`                | DID or Entity Identifier | a version of UniMe that did not record how (`AppState` version 1)               | DID or Entity Identifier |
+| Method                    | Identity                 | Verified by                                                                                 | Key                      |
+| ------------------------- | ------------------------ | ------------------------------------------------------------------------------------------- | ------------------------ |
+| `well_known_did_document` | DID                      | its DID document, served at `/.well-known/did.json` of the party's DNS name                 | DNS name                 |
+| `signed_metadata`         | DNS name                 | `signed_metadata` under an `x5c` chain that validates against a trust anchor                | DNS name                 |
+| `signed_request`          | DID                      | a SIOPv2 or OpenID4VP request signed with a key of the DID                                  | DID                      |
+| `entity_configuration`    | Entity Identifier        | an OpenID4VP request signed with a key of its Entity Configuration (ADR 0007)               | Entity Identifier        |
+| `credential_certificate`  | DNS name                 | the issuer's credentials, signed under an `x5c` chain that validates against a trust anchor | DNS name                 |
+| `credential_signature`    | DID                      | nothing: the DID that signs the credentials of an issuer not verified otherwise             | DNS name                 |
+| `migrated`                | DID or Entity Identifier | a version of UniMe that did not record how (`AppState` version 1)                           | DID or Entity Identifier |
 
 A proof joins a connection only when it binds its identity to the connection's key, or is found under the key. The
 wallet never links two identities because they merely occur together. A `credential_signature` verifies nobody: it
@@ -98,9 +99,20 @@ the one that cannot be:
    Signed metadata that verifies but gives no valid metadata is an error, not replaced by the unsigned values. An
    issuer with a `signed_metadata` proof gets no presentation in an Interactive Authorization unless the metadata
    loaded for the offer is signed, since its authorization server is taken from that metadata.
-3. Otherwise an issuer that publishes no DID document is accepted as unverified, and bound to the DID that signs its
-   credential with a `credential_signature` proof ([ADR 0005](0005-unverified-oid4vci-issuers.md)). One whose DID
-   document is unavailable is rejected.
+3. Otherwise an issuer that publishes no DID document is accepted as unverified. Once its credentials arrive:
+   - when UniMe has trust anchors and they are signed under an `x5c` chain (SD-JWT VC §3.5, HAIP 1.0), every one of
+     them must validate against a trust anchor, verify with the leaf's key, have its disclosures match its digests, and
+     have a leaf with the `credential_issuer` URL's host as a DNS name (no wildcard). Its `iss`, when present, must be
+     the `credential_issuer` URL; without `iss` the `credential_issuer` URL must be an origin (no path, port or query),
+     so a credential of one tenant or port of a host cannot vouch for another. The issuer then gets a
+     `credential_certificate` proof of that DNS name. When one credential fails, nothing is stored, unless its `kid`
+     names a DID key: then it is verified with the DID as below. Most HAIP issuers publish no `signed_metadata` (the
+     Findynet demo's Authbound and Paradym issuers, 17 Dec 2026), so this is how they are verified;
+   - otherwise, also without trust anchors, it is bound to the DID that signs its credential with a
+     `credential_signature` proof ([ADR 0005](0005-unverified-oid4vci-issuers.md)). A credential with an `x5c` chain
+     and no DID key then fails, as before.
+
+   One whose DID document is unavailable is rejected.
 
 The issuer's connection is keyed by its DNS name in each case.
 
@@ -144,7 +156,8 @@ The UI keeps what a party claims apart from what the wallet verified:
 ## Consequences
 
 - Issuers that follow HAIP can be accepted without publishing a DID document, and their identity is still verified
-  before the user accepts the connection.
+  before the user accepts the connection when they sign their metadata. One that does not is verified by the
+  certificate of its credentials, after the user accepted: the prompt shows it as not verified, as under ADR 0005.
 - An issuer keeps its connection when it moves from a DID document to a certificate for the same DNS name, or the other
   way around.
 - The wallet decides which certificate authorities may vouch for an identity. Shipping and updating trust anchors

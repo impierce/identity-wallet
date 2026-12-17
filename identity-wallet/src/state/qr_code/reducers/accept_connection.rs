@@ -80,7 +80,7 @@ pub async fn accept_connection(state: AppState, action: Action) -> Result<AppSta
         };
 
         let (client_metadata, active_flow) =
-            get_client_metadata_init_active_flow(parsed_qr_code.clone(), &state.trust_anchors).await?;
+            get_client_metadata_init_active_flow(parsed_qr_code.clone(), &state.x509_trust_anchors()).await?;
         info!(
             "Retrieved client metadata of {} with {} proof(s)",
             crate::logging::url_host(&client_metadata.connection_url),

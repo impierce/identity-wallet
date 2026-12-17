@@ -44,6 +44,25 @@ UNIME_EXTRA_CA_CERTS=/absolute/path/to/test-ca.pem pnpm tauri dev
   UniMe gives the library's `Wallet` and `ProviderManager` a client with the same trust anchors
   (`get_openid4vc_http_client`).
 
+## Trusting a test PKI for X.509 identities
+
+Issuers and verifiers identified by an `x5c` certificate chain are verified against `AppState::trust_anchors`
+([ADR 0004](adr/0004-identities-verified-with-did-or-x509.md)), which a profile reset empties. A debug build adds the CA
+certificates of the PEM file `UNIME_TRUST_ANCHORS` names to them, for a test PKI such as the one a self-hosted
+conformance suite signs its requests under:
+
+```sh
+UNIME_TRUST_ANCHORS=/absolute/path/to/test-root.pem pnpm tauri dev
+```
+
+- These anchors are separate from `UNIME_EXTRA_CA_CERTS`: one is for TLS, the other for who a party is.
+- They are added where the anchors are used and never stored, so they survive a profile reset and leave `state.json`
+  alone.
+- Each must be a CA certificate (`basicConstraints` `cA`); any other certificate in the file, a self-signed leaf
+  among them, is left out, and the log says how many.
+- UniMe reads the file once and logs a warning with the number of anchors it gives, or an error without naming the file.
+- Release builds do not contain this.
+
 ## Authorization without the browser
 
 For an offer with the `authorization_code` grant, UniMe pushes the authorization request, opens the authorization

@@ -136,6 +136,17 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// The CA certificates, in PEM, that X.509 identities are verified against: [`Self::trust_anchors`], and in a debug
+    /// build also those of the file `UNIME_TRUST_ANCHORS` names ([`crate::x509::debug_trust_anchors`]), which are never
+    /// stored.
+    pub fn x509_trust_anchors(&self) -> Vec<String> {
+        #[allow(unused_mut)]
+        let mut trust_anchors = self.trust_anchors.clone();
+        #[cfg(debug_assertions)]
+        trust_anchors.extend(crate::x509::debug_trust_anchors::get().iter().cloned());
+        trust_anchors
+    }
+
     pub fn insert_extension(mut self, key: &str, extension: Box<dyn FeatTrait>) -> Self {
         self.extensions.insert(key.to_string(), extension);
         self

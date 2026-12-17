@@ -104,6 +104,10 @@ pub enum ProofMethod {
     /// An OpenID4VP request signed with a key of the `openid_credential_verifier` metadata in the Entity Configuration
     /// published at the party's Entity Identifier (ADR 0007).
     EntityConfiguration,
+    /// The credentials of an issuer verified neither by a DID document nor by signed metadata, signed under an `x5c`
+    /// certificate chain that validates against a trust anchor and whose leaf certificate has the party's DNS name
+    /// (SD-JWT VC §3.5, HAIP 1.0). Verified only once the credentials are received (ADR 0004).
+    CredentialCertificate,
     /// The DID that signs the credentials of an issuer that is not verified otherwise (ADR 0005). It verifies nobody: it
     /// only records the DID, so that later credentials of the issuer are held to it.
     CredentialSignature,
