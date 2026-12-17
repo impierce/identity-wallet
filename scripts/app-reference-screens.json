@@ -249,7 +249,7 @@
         {
           "route": "/me/settings/app/keys",
           "name": "Key management",
-          "purpose": "Developer mode only. Shows the keys of the wallet and sets the preferred key type."
+          "purpose": "Developer mode only. Shows the keys of the wallet, which signing algorithms are enabled, and sets the preferred key type."
         },
         {
           "route": "/me/settings/about",
