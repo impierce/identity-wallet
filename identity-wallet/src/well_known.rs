@@ -386,6 +386,12 @@ mod tests {
         ] {
             let error = for_prompt(signed.clone(), true).await.unwrap_err();
             assert!(error.is::<InvalidSignedMetadata>(), "{error:#}");
+            assert_eq!(
+                crate::user_error::ErrorCause::from_app_error(
+                    &crate::error::AppError::GetCredentialIssuerMetadataError(error)
+                ),
+                crate::user_error::ErrorCause::InvalidResponse
+            );
             // Not vouched for by a trusted certificate, the signed values are ignored and the unsigned ones used.
             assert!(for_prompt(signed, false).await.unwrap().is_some());
         }
