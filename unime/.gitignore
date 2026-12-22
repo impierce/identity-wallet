@@ -5,6 +5,8 @@ node_modules
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 /coverage
+/test-results
+/playwright-report
 
 # Environment variables
 .env

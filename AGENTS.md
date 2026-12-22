@@ -68,6 +68,10 @@ pnpm test
 # Non-watch frontend test run and coverage
 pnpm --filter unime exec vitest run
 pnpm --filter unime coverage
+
+# Browser tests: the built frontend in Chromium, against a mocked backend. Install the browser once
+pnpm --filter unime exec playwright install chromium
+pnpm test:browser
 ```
 
 ### One checkout per branch, several instances side by side
@@ -215,6 +219,10 @@ Reducers return a new `AppState` or `AppError`; on failure, the previous state i
   page-specific components and helpers next to their routes.
 - Place frontend unit tests beside the source as `*.test.ts` or `*.spec.ts`. Vitest runs them in jsdom. Mock Tauri
   boundaries and keep these tests focused on frontend behavior.
+- Browser tests of whole flows live in `unime/tests/browser/`. The test plays the backend: it checks the action the
+  frontend dispatched, then sets the state that follows (typed with `@bindings`, shared ones in `states.ts`). A new
+  Tauri command or plugin call needs an answer in `mock-backend.ts`; a test fails on one that is missing there. They
+  do not cover the Rust backend, native plugins or the mobile webviews.
 - Test Rust reducers thoroughly. Unit tests live beside Rust modules; full action-to-state tests live in
   `unime/src-tauri/tests/` and pair action fixtures with expected-state fixtures.
 - Follow existing naming and serialized action strings exactly; they form the frontend/backend protocol.
@@ -356,6 +364,7 @@ should pass:
 pnpm format:check
 pnpm lint
 pnpm test
+pnpm test:browser
 pnpm check
 (cd identity-wallet && cargo fmt -- --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test)
 (cd unime/src-tauri && cargo fmt -- --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test)

@@ -11,6 +11,7 @@
     "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --tsgo --watch",
     "test": "vitest",
     "coverage": "vitest run --coverage",
+    "test:browser": "playwright test",
     "lint": "eslint .",
     "tauri": "tauri",
     "typesafe-i18n": "typesafe-i18n --no-watch"
@@ -26,6 +27,7 @@
     "@lottiefiles/lottie-player": "^2.0.12",
     "@melt-ui/pp": "^0.3.2",
     "@melt-ui/svelte": "^0.86.6",
+    "@playwright/test": "^1.63.0",
     "@sveltejs/adapter-static": "^3.0.11",
     "@sveltejs/kit": "^2.70.4",
     "@sveltejs/vite-plugin-svelte": "^6.2.4",

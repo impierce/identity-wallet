@@ -12,7 +12,7 @@ interface OnboardingState {
   biometrics_enabled?: boolean;
 }
 
-const empty_state: AppState = {
+export const empty_state: AppState = {
   version: 0,
   dids: {},
   connections: [],

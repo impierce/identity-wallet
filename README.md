@@ -91,6 +91,8 @@ Run the following commands from the project root:
 pnpm format
 pnpm lint
 pnpm test
+pnpm --filter unime exec playwright install chromium # once
+pnpm test:browser
 ```
 
 Run these commands from `./unime/src-tauri`:
