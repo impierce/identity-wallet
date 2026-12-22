@@ -50,7 +50,10 @@ pub enum CurrentUserPrompt {
         logo_uri: Option<String>,
         #[ts(type = "Record<string, any>")]
         credential_configurations: HashMap<String, CredentialConfigurationsSupportedObject>,
-        #[ts(optional, type = "{ input_mode?: 'numeric' | 'text'; length?: number }")]
+        #[ts(
+            optional,
+            type = "{ input_mode?: 'numeric' | 'text'; length?: number; description?: string }"
+        )]
         tx_code: Option<TxCodeConstraints>,
     },
     #[serde(rename = "share-credentials")]
@@ -85,6 +88,15 @@ pub struct ClientMetadata {
     /// [`crate::identity::ProofMethod::CredentialSignature`] proof only from the credential it signs (ADR 0005). Stored as `client_id`
     /// before `AppState` version 2.
     pub proofs: Vec<Proof>,
+    /// The counterparty's OpenID Federation Entity Identifier, where it differs from `connection_url`: an OID4VCI
+    /// issuer's `credential_issuer`, as received (DIIP v5, Appendix B, "Entity Identifier"). Its Entity Configuration
+    /// is at this identifier with `/.well-known/openid-federation` appended, path included (OpenID Federation 1.0,
+    /// Section 9). For a verifier, the Entity Identifier of its `openid_federation:` Client Identifier, which an
+    /// [`crate::identity::ProofMethod::EntityConfiguration`] proof verifies (ADR 0007); `None` for one identified by a
+    /// DID: its federation is looked up at `connection_url`.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
 }
 
 impl ClientMetadata {
@@ -172,6 +184,7 @@ mod tests {
                     Identity::did("did:example:123").unwrap(),
                     crate::identity::ProofMethod::SignedRequest,
                 )],
+                entity_id: None,
             },
             connection_data: None,
             domain_validation: Box::new(ValidationResult {

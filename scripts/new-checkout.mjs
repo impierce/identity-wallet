@@ -4,7 +4,7 @@
 // Usage: pnpm checkout:branch <branch> [--from <base>] [--dir <path>]
 //
 // An existing local or remote branch is checked out as is; otherwise a new branch is created from `--from`
-// (default: origin/dev). The default directory is `../identity-wallet-<branch>` with `/` replaced by `-`.
+// (default: origin/main). The default directory is `../identity-wallet-<branch>` with `/` replaced by `-`.
 import { execFileSync, execSync } from 'node:child_process';
 import { copyFileSync, existsSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -13,7 +13,7 @@ import { parseArgs } from 'node:util';
 const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
-    from: { type: 'string', default: 'origin/dev' },
+    from: { type: 'string', default: 'origin/main' },
     dir: { type: 'string' },
   },
 });

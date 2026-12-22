@@ -3,7 +3,8 @@
 ## Status
 
 Proposed. Supersedes [ADR 0001](0001-did-based-client-identification.md). Amends
-[ADR 0005](0005-unverified-oid4vci-issuers.md) where noted.
+[ADR 0005](0005-unverified-oid4vci-issuers.md), [ADR 0006](0006-issuers-sharing-a-did.md) and
+[ADR 0007](0007-verifiers-identified-by-entity-identifier.md) where noted.
 
 ## Context
 
@@ -36,22 +37,25 @@ identifiers.
 
 A **connection** is the party the user interacts with. It has:
 
-- a **key**, what the connection is found by: the DNS name of the party when a proof binds it to one, otherwise its
-  DID;
+- a **key**, what the connection is found by: the Entity Identifier of a party verified with its Entity
+  Configuration, the DNS name of the party when a proof binds it to one, otherwise its DID;
 - **proofs**: each an identity of the party, and how the wallet verified it.
 
-An **identity** is a DID, or the DNS name a certificate chain certifies, written `x509_san_dns:<DNS name>` (the client
-identifier syntax of OpenID4VP 1.0 §5.9.3). For a certificate, the DNS name and not the certificate is the identity:
+An **identity** is a DID, the DNS name a certificate chain certifies, written `x509_san_dns:<DNS name>`, or an OpenID
+Federation Entity Identifier, written `openid_federation:<Entity Identifier>` (the client identifier syntax of OpenID4VP
+1.0 §5.9.3). For a certificate, the DNS name and not the certificate is the identity:
 certificates are renewed and re-keyed while the name stays, and the name is what a trust anchor's name constraints
 cover.
 
-| Method                    | Identity | Verified by                                                                     | Key      |
-| ------------------------- | -------- | ------------------------------------------------------------------------------- | -------- |
-| `well_known_did_document` | DID      | its DID document, served at `/.well-known/did.json` of the party's DNS name     | DNS name |
-| `signed_metadata`         | DNS name | `signed_metadata` under an `x5c` chain that validates against a trust anchor    | DNS name |
-| `signed_request`          | DID      | a SIOPv2 or OpenID4VP request signed with a key of the DID                      | DID      |
-| `credential_signature`    | DID      | nothing: the DID that signs the credentials of an issuer not verified otherwise | DNS name |
-| `migrated`                | DID      | a version of UniMe that did not record how (`AppState` version 1)               | DID      |
+| Method                    | Identity                 | Verified by                                                                                 | Key                      |
+| ------------------------- | ------------------------ | ------------------------------------------------------------------------------------------- | ------------------------ |
+| `well_known_did_document` | DID                      | its DID document, served at `/.well-known/did.json` of the party's DNS name                 | DNS name                 |
+| `signed_metadata`         | DNS name                 | `signed_metadata` under an `x5c` chain that validates against a trust anchor                | DNS name                 |
+| `signed_request`          | DID                      | a SIOPv2 or OpenID4VP request signed with a key of the DID                                  | DID                      |
+| `entity_configuration`    | Entity Identifier        | an OpenID4VP request signed with a key of its Entity Configuration (ADR 0007)               | Entity Identifier        |
+| `credential_certificate`  | DNS name                 | the issuer's credentials, signed under an `x5c` chain that validates against a trust anchor | DNS name                 |
+| `credential_signature`    | DID                      | nothing: the DID that signs the credentials of an issuer not verified otherwise             | DNS name                 |
+| `migrated`                | DID or Entity Identifier | a version of UniMe that did not record how (`AppState` version 1)                           | DID or Entity Identifier |
 
 A proof joins a connection only when it binds its identity to the connection's key, or is found under the key. The
 wallet never links two identities because they merely occur together. A `credential_signature` verifies nobody: it
@@ -60,6 +64,13 @@ records which DID an unverified issuer signs with, so that its later credentials
 A connection is found by its key, or else by an identity it shares with the party, so that a connection stored under
 its DID is found by a party now keyed by its DNS name. Each interaction replaces the connection's key and proofs with the
 ones just verified; the connection keeps its id.
+
+Among the connections found, the issuer's Entity Identifier picks one (amends ADR 0006): the tenants of a multi-tenant
+agent share a DNS name and may sign with one DID, and each is a connection of its own. An issuer takes the connection
+with its Entity Identifier, else one without (stored before it was recorded, or created for a verifier). A party without
+one, a verifier identified by a DID, takes the most recently used connection found; when that is an issuer's, it stays
+the issuer's: its key, proofs, name, URL, Entity Identifier and ecosystems are kept, and only the interaction time
+changes.
 
 ### Trust anchors
 
@@ -99,9 +110,24 @@ the one that cannot be:
    Signed metadata that verifies but gives no valid metadata is an error, not replaced by the unsigned values. An
    issuer with a `signed_metadata` proof gets no presentation in an Interactive Authorization unless the metadata
    loaded for the offer is signed, since its authorization server is taken from that metadata.
-3. Otherwise an issuer that publishes no DID document is accepted as unverified, and bound to the DID that signs its
-   credential with a `credential_signature` proof ([ADR 0005](0005-unverified-oid4vci-issuers.md)). One whose DID
-   document is unavailable is rejected.
+3. Otherwise an issuer that publishes no DID document is accepted as unverified. Once its credentials arrive:
+   - when UniMe has trust anchors and they are signed under an `x5c` chain (SD-JWT VC §3.5, HAIP 1.0), every one of
+     them must validate against a trust anchor, verify with the leaf's key, have its disclosures match its digests, and
+     have a leaf with the `credential_issuer` URL's host as a DNS name (no wildcard). Its `iss`, when present, must be
+     the `credential_issuer` URL; without `iss` the `credential_issuer` URL must be an origin (no path, port or query),
+     so a credential of one tenant or port of a host cannot vouch for another. The issuer then gets a
+     `credential_certificate` proof of that DNS name. When one credential fails, nothing is stored, unless its `kid`
+     names a DID key: then it is verified with the DID as below. The chain is validated at the wallet's clock; the
+     credential's own `exp`, `nbf` and `iat` are judged as for a DID-signed credential of its format: an SD-JWT is
+     stored whatever they say and shown as expired or not yet valid, a `jwt_vc_json` credential is refused once its
+     `exp` has passed by more than 60 seconds. Signed metadata is refused when its times miss the wallet's clock by more
+     than 60 seconds. Most HAIP issuers publish no `signed_metadata` (the
+     Findynet demo's Authbound and Paradym issuers, 17 Dec 2026), so this is how they are verified;
+   - otherwise, also without trust anchors, it is bound to the DID that signs its credential with a
+     `credential_signature` proof ([ADR 0005](0005-unverified-oid4vci-issuers.md)). A credential with an `x5c` chain
+     and no DID key then fails, as before.
+
+   One whose DID document is unavailable is rejected.
 
 The issuer's connection is keyed by its DNS name in each case.
 
@@ -120,6 +146,11 @@ A verifier identified as `x509_san_dns:` or `x509_hash:` needs its signed reques
 leaf, and the leaf matched against the client identifier. openid4vc verifies requests only with keys it resolves from
 a DID (`oid4vc_core::Verify`, impierce/openid4vc#210). Until it can, a verifier is verified by a `signed_request` proof
 of its DID, keyed by that DID, and a client identifier that is not a DID is rejected as before.
+
+A verifier identified as `openid_federation:` (ADR 0007) is verified by an `entity_configuration` proof of its Entity
+Identifier, and keyed by it (amends ADR 0007, which identified it by `ClientMetadata.identified_by_entity_id` and stored
+its connection without a DID). An Entity Identifier under a path, as for a tenant of a shared host, does not stand for
+the DNS name, so it is not keyed by the DNS name.
 
 ### Domain linkage and linked verifiable presentations
 
@@ -140,14 +171,17 @@ The UI keeps what a party claims apart from what the wallet verified:
 ## Consequences
 
 - Issuers that follow HAIP can be accepted without publishing a DID document, and their identity is still verified
-  before the user accepts the connection.
+  before the user accepts the connection when they sign their metadata. One that does not is verified by the
+  certificate of its credentials, after the user accepted: the prompt shows it as not verified, as under ADR 0005.
 - An issuer keeps its connection when it moves from a DID document to a certificate for the same DNS name, or the other
   way around.
 - The wallet decides which certificate authorities may vouch for an identity. Shipping and updating trust anchors
   becomes part of a release, and an anchor that is compromised or too broad vouches for identities it should not.
 - `AppState` version 2 replaces a connection's `did` with `key` and `proofs`, and the pending connection's
-  `ClientMetadata.client_id` with `proofs`. A version 1 DID becomes a `migrated` proof, keyed by the DID until the
-  connection is verified again. Older versions of UniMe cannot read a state written by version 2.
+  `ClientMetadata.client_id` and `identified_by_entity_id` with `proofs`. A version 1 DID becomes a `migrated` proof,
+  keyed by the DID until the connection is verified again. A version 1 connection without a DID, a verifier identified
+  by its Entity Identifier, gets a `migrated` proof of its `entity_id` and is keyed by it. Older versions of UniMe cannot
+  read a state written by version 2.
 - An unverified issuer that signs with a new DID under the same DNS name is refused, where ADR 0005 gave it a
   connection of its own. A version 1 state with two such connections keeps both; the second is refused at its next
   issuance.

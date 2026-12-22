@@ -36,7 +36,7 @@ pub async fn read_credential_offer(state: AppState, action: Action) -> Result<Ap
         info!("credential issuer url: {credential_issuer_url:?}");
 
         let credential_issuer_metadata =
-            get_verified_credential_issuer_metadata(&credential_issuer_url, &state.trust_anchors.enabled())
+            get_verified_credential_issuer_metadata(&credential_issuer_url, &state.x509_trust_anchors())
                 .await
                 .ok();
 
@@ -252,6 +252,7 @@ mod tests {
                     crate::identity::Identity::did("did:example:123").unwrap(),
                     crate::identity::ProofMethod::WellKnownDidDocument,
                 )],
+                entity_id: None,
             },
             connection_data: None,
             domain_validation: Box::new(ValidationResult {

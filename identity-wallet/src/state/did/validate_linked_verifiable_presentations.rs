@@ -248,7 +248,7 @@ async fn get_validated_linked_credential_data(
 
             let linked_domains = validated_linked_domains.iter().map(|result| result.url.clone()).collect::<Vec<url::Url>>();
             let (issuer_name, issuer_logo_uri) = get_issuer_info(&linked_domains).await;
-            let issuance_date = linked_verifiable_credential.credential.issuance_date.to_rfc3339();
+            let issuance_date = linked_verifiable_credential.credential.issuance_date.to_string();
 
             debug!("LinkedVerifiableCredentialData: name: {credential_name:?}, credential_logo_uri: {credential_logo_uri:?}, issuer_name: {issuer_name:?}, issuer_logo_uri: {issuer_logo_uri:?}, issuance_date: {issuance_date}, validated_linked_domains: {linked_domains:#?}");
 
@@ -527,8 +527,8 @@ mod tests {
             let claims = DomainLinkageCredentialBuilder::new(
                 Did::parse(&self.did()).unwrap(),
                 &self.domain,
-                Utc::now(),
-                Utc::now() + chrono::Duration::seconds(60),
+                identity_kit::vc::Timestamp::now(),
+                identity_kit::vc::Timestamp::now() + std::time::Duration::from_secs(60),
             )
             .unwrap()
             .jwt_claims();

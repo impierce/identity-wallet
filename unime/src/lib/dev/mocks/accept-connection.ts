@@ -234,6 +234,12 @@ export const mocks = {
     ...withClientMetadata({ proofs: [] }),
     domain_validation: { status: 'Unknown', url: 'https://www.bestdex.com/' },
   },
+  // A verifier with the `openid_federation:` Client Identifier Prefix: no DID, verified by the Entity Configuration at
+  // its Entity Identifier (ADR 0007), so no "identity not verified" warning.
+  'federation-verifier': withClientMetadata({
+    proofs: [{ identity: 'openid_federation:https://www.bestdex.com', method: 'entity_configuration' }],
+    entity_id: 'https://www.bestdex.com',
+  }),
   'long-name': withClientMetadata({ client_name: 'Stichting Nederlandse Organisatie voor Wetenschappelijk Onderzoek' }),
   'no-logo': withClientMetadata({ logo_uri: null }),
   // A `connection_url` that does not parse: `hostname` gives up, so the domain line

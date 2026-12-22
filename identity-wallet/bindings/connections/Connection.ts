@@ -6,4 +6,4 @@ import type { LinkedVerifiableCredentialData } from "../user_prompt/LinkedVerifi
 import type { Proof } from "./Proof";
 import type { ValidationStatus } from "../user_prompt/ValidationStatus";
 
-export interface Connection { id: string, name: string, url: string, key: ConnectionKey, proofs: Array<Proof>, verified: boolean, first_interacted: string, last_interacted: string, linked_verifiable_presentations?: Array<LinkedVerifiableCredentialData>, ecosystems?: Array<EcosystemProfile>, ecosystems_check?: EcosystemsCheck, domain_validation?: [ValidationStatus, string], }
+export interface Connection { id: string, name: string, url: string, key: ConnectionKey, proofs: Array<Proof>, verified: boolean, first_interacted: string, last_interacted: string, linked_verifiable_presentations?: Array<LinkedVerifiableCredentialData>, ecosystems?: Array<EcosystemProfile>, ecosystems_check?: EcosystemsCheck, entity_id?: string, domain_validation?: [ValidationStatus, string], }

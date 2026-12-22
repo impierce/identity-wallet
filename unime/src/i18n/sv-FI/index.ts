@@ -328,6 +328,8 @@ const sv_FI = {
       NAVBAR_TITLE: 'Intygsserbjudande',
       DESCRIPTION: 'erbjuder dig följande intyg',
       ACCEPT: 'Acceptera intyg',
+      TX_CODE_REQUIRED: 'En kod behövs för att acceptera dessa intyg.',
+      TX_CODE_PLACEHOLDER: 'Ange koden',
     },
     CONNECTION_REQUEST: {
       NAVBAR_TITLE: 'Anslutningsförfrågan',
@@ -493,6 +495,12 @@ const sv_FI = {
         NATIONALITY: 'Nationalitet',
         BIRTH_DATE: 'Födelsedatum',
         BIRTH_PLACE: 'Födelseort',
+      },
+      STRUCTURED: {
+        ITEM: 'Objekt {position}',
+        ENTRY: 'Post {position}',
+        FIELDS: '{count} {{fält|fält}}',
+        ENTRIES: '{count} {{post|poster}}',
       },
     },
     ACTIONS: {
@@ -695,6 +703,8 @@ const sv_FI = {
     NO_RESPONSE: 'Inget svar',
     UNKNOWN_ERROR: 'unknown_error',
     AUTO_CLOSE: 'Stängs automatiskt om {seconds} s',
+    CONTINUE_TO: 'Fortsätt till {host}',
+    CONTINUE_BODY: '{name} ber dig fortsätta på {host}. Då öppnas din webbläsare.',
     DONE: 'Klar',
     TRY_AGAIN: 'Försök igen',
     COPY_DETAILS: 'Kopiera feldetaljer',

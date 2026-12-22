@@ -327,6 +327,8 @@ const en = {
       NAVBAR_TITLE: 'Credential Offer',
       DESCRIPTION: 'is offering you the following credentials',
       ACCEPT: 'Accept credentials',
+      TX_CODE_REQUIRED: 'A code is required to accept these credentials.',
+      TX_CODE_PLACEHOLDER: 'Enter code',
     },
     CONNECTION_REQUEST: {
       NAVBAR_TITLE: 'Connection Request',
@@ -493,6 +495,12 @@ const en = {
         NATIONALITY: 'Nationality',
         BIRTH_DATE: 'Date of birth',
         BIRTH_PLACE: 'Place of birth',
+      },
+      STRUCTURED: {
+        ITEM: 'Item {position:number}',
+        ENTRY: 'Entry {position:number}',
+        FIELDS: '{count:number} {{field|fields}}',
+        ENTRIES: '{count:number} {{entry|entries}}',
       },
     },
     ACTIONS: {
@@ -695,6 +703,8 @@ const en = {
     NO_RESPONSE: 'No response',
     UNKNOWN_ERROR: 'unknown_error',
     AUTO_CLOSE: 'Closing automatically in {seconds:number} s',
+    CONTINUE_TO: 'Continue to {host:string}',
+    CONTINUE_BODY: '{name:string} asks you to continue at {host:string}. This opens your browser.',
     DONE: 'Done',
     TRY_AGAIN: 'Try again',
     COPY_DETAILS: 'Copy error details',

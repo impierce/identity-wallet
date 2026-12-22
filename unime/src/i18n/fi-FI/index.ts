@@ -329,6 +329,8 @@ const fi_FI = {
       NAVBAR_TITLE: 'Valtuustarjous',
       DESCRIPTION: 'tarjoaa sinulle seuraavat valtuudet',
       ACCEPT: 'Hyväksy valtuudet',
+      TX_CODE_REQUIRED: 'Näiden valtuuksien hyväksymiseen tarvitaan koodi.',
+      TX_CODE_PLACEHOLDER: 'Syötä koodi',
     },
     CONNECTION_REQUEST: {
       NAVBAR_TITLE: 'Yhteyspyyntö',
@@ -493,6 +495,12 @@ const fi_FI = {
         NATIONALITY: 'Kansalaisuus',
         BIRTH_DATE: 'Syntymäaika',
         BIRTH_PLACE: 'Syntymäpaikka',
+      },
+      STRUCTURED: {
+        ITEM: 'Kohde {position}',
+        ENTRY: 'Merkintä {position}',
+        FIELDS: '{count} {{kenttä|kenttää}}',
+        ENTRIES: '{count} {{merkintä|merkintää}}',
       },
     },
     ACTIONS: {
@@ -693,6 +701,8 @@ const fi_FI = {
     NO_RESPONSE: 'Ei vastausta',
     UNKNOWN_ERROR: 'unknown_error',
     AUTO_CLOSE: 'Sulkeutuu automaattisesti {seconds} s kuluttua',
+    CONTINUE_TO: 'Jatka osoitteeseen {host}',
+    CONTINUE_BODY: '{name} pyytää sinua jatkamaan osoitteessa {host}. Tämä avaa selaimesi.',
     DONE: 'Valmis',
     TRY_AGAIN: 'Yritä uudelleen',
     COPY_DETAILS: 'Kopioi virheen tiedot',

@@ -43,3 +43,43 @@ UNIME_EXTRA_CA_CERTS=/absolute/path/to/test-ca.pem pnpm tauri dev
 - It applies to every request UniMe sends, the OpenID4VCI and OpenID4VP requests of the openid4vc library included:
   UniMe gives the library's `Wallet` and `ProviderManager` a client with the same trust anchors
   (`get_openid4vc_http_client`).
+
+## Trusting a test PKI for X.509 identities
+
+Issuers identified by an `x5c` certificate chain, through their `signed_metadata` or the certificate of their
+credentials, are verified against the enabled `AppState::trust_anchors`
+([ADR 0004](adr/0004-identities-verified-with-did-or-x509.md)). In developer mode, Settings → App → Trust anchors
+enables the curated ones and adds a CA certificate from a URL; a profile reset undoes both. A debug build also adds the
+CA certificates of the PEM file `UNIME_TRUST_ANCHORS` names, for a test PKI of a local issuer:
+
+```sh
+UNIME_TRUST_ANCHORS=/absolute/path/to/test-root.pem pnpm tauri dev
+```
+
+- These anchors are separate from `UNIME_EXTRA_CA_CERTS`: one is for TLS, the other for who a party is.
+- They are added where the anchors are used and never stored, so they survive a profile reset and leave `state.json`
+  alone.
+- Each must be a CA certificate (`basicConstraints` `cA`); any other certificate in the file, a self-signed leaf
+  among them, is left out, and the log says how many.
+- UniMe reads the file once and logs a warning with the number of anchors it gives, or an error without naming the file.
+- Release builds do not contain this.
+- Verifiers with an `x509_san_dns:` or `x509_hash:` Client Identifier are still refused, with or without anchors:
+  their requests are verified once openid4vc can.
+
+## Authorization without the browser
+
+For an offer with the `authorization_code` grant, UniMe pushes the authorization request, opens the authorization
+endpoint in the system browser and waits for the `unime://callback` deep link with the code. An automated test can
+take the browser's part in a debug build:
+
+```sh
+UNIME_DEV_NO_BROWSER=true LOG_FULL_PAYLOADS=true pnpm tauri:mcp
+```
+
+- With `UNIME_DEV_NO_BROWSER=true`, UniMe does not open the browser and logs a warning instead.
+- With `LOG_FULL_PAYLOADS=true`, the authorization URL is logged at DEBUG (`Authorization URL: …`). Debug builds send
+  their logs to the WebView too, where a test reads it.
+- The test logs in at that URL and sends the code back as the deep link would: the action
+  `[Credential Offer] Code received` with the `code` and `state` of the redirect, and `is_pre_authorized` and
+  `is_interactive` both `false` (required, without defaults).
+- Release builds ignore it: they always open the browser, whatever the environment says.

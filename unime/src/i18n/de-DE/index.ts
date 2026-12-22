@@ -328,6 +328,8 @@ const de_DE = {
       NAVBAR_TITLE: 'Credential-Angebot',
       DESCRIPTION: 'bietet dir die folgenden Credentials an',
       ACCEPT: 'Credentials annehmen',
+      TX_CODE_REQUIRED: 'Um diese Credentials anzunehmen, ist ein Code nötig.',
+      TX_CODE_PLACEHOLDER: 'Code eingeben',
     },
     CONNECTION_REQUEST: {
       NAVBAR_TITLE: 'Verbindungsanfrage',
@@ -493,6 +495,12 @@ const de_DE = {
         NATIONALITY: 'Staatsangehörigkeit',
         BIRTH_DATE: 'Geburtsdatum',
         BIRTH_PLACE: 'Geburtsort',
+      },
+      STRUCTURED: {
+        ITEM: 'Element {position}',
+        ENTRY: 'Eintrag {position}',
+        FIELDS: '{count} {{Feld|Felder}}',
+        ENTRIES: '{count} {{Eintrag|Einträge}}',
       },
     },
     ACTIONS: {
@@ -698,6 +706,8 @@ const de_DE = {
     NO_RESPONSE: 'Keine Antwort',
     UNKNOWN_ERROR: 'unknown_error',
     AUTO_CLOSE: 'Schließt automatisch in {seconds} s',
+    CONTINUE_TO: 'Weiter zu {host}',
+    CONTINUE_BODY: '{name} bittet dich, bei {host} fortzufahren. Dafür wird dein Browser geöffnet.',
     DONE: 'Fertig',
     TRY_AGAIN: 'Erneut versuchen',
     COPY_DETAILS: 'Fehlerdetails kopieren',

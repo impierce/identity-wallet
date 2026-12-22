@@ -31,6 +31,8 @@ pub struct RefreshCredentialEcosystems {
 #[derive(Debug, Clone)]
 pub struct ResolvedEcosystems {
     pub connection_id: String,
+    /// Where the ecosystems were resolved: applied only while the connection still resolves there.
+    pub target: url::Url,
     pub result: Result<Vec<EcosystemProfile>, EcosystemsUnavailable>,
 }
 
@@ -49,7 +51,11 @@ impl ActionTrait for RefreshCredentialEcosystems {
             let result = resolve_issuer_ecosystems(&url).await;
             Arc::new(RefreshCredentialEcosystems {
                 credential_id,
-                resolved: Some(ResolvedEcosystems { connection_id, result }),
+                resolved: Some(ResolvedEcosystems {
+                    connection_id,
+                    target: url,
+                    result,
+                }),
             }) as Action
         }))
     }

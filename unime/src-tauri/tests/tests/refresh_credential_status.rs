@@ -3,6 +3,7 @@ use crate::common::{
     json_example, test_managers, TEST_PASSWORD,
 };
 use identity_kit::status_list::{StatusList, StatusListToken, StatusType};
+use identity_kit::vc::Timestamp;
 use identity_wallet::oid4vc_core::jwt;
 use identity_wallet::state::credentials::reducers::{
     refresh_all_credential_statuses::refresh_all_credential_statuses,
@@ -309,7 +310,7 @@ async fn refresh_against_signed_status_list(
     status.uri = uri.parse().unwrap();
     let before = (status.status, status.last_checked.clone());
 
-    let expires_at = expired.then(|| chrono::Utc::now() - chrono::Duration::hours(1));
+    let expires_at = expired.then(|| Timestamp::now() - Duration::from_secs(60 * 60));
     let status_list_jwt = signed_status_list_jwt(subject, &uri, status.idx, expires_at).await;
 
     Mock::given(method("GET"))
@@ -368,15 +369,10 @@ async fn test_refresh_credential_status_ignores_an_expired_status_list() {
 
 /// A status list token for `uri`, signed by the test wallet's own did:key, that marks index `idx` INVALID and expires
 /// at `expires_at`, if given.
-async fn signed_status_list_jwt(
-    subject: Arc<Subject>,
-    uri: &str,
-    idx: u64,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
-) -> String {
+async fn signed_status_list_jwt(subject: Arc<Subject>, uri: &str, idx: u64, expires_at: Option<Timestamp>) -> String {
     let mut status_list = StatusList::new(1, 1024).unwrap();
     status_list.set(idx, StatusType::INVALID).unwrap();
-    let mut token = StatusListToken::new(uri, chrono::Utc::now() - chrono::Duration::hours(2), status_list);
+    let mut token = StatusListToken::new(uri, Timestamp::now() - Duration::from_secs(2 * 60 * 60), status_list);
     if let Some(expires_at) = expires_at {
         token = token.with_expires_at(expires_at);
     }

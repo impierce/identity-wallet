@@ -191,6 +191,22 @@ pub mod tests {
         }
     }
 
+    /// The CA certificate `pem` as the only trust anchor, added by the user.
+    pub fn trusting(pem: &str) -> TrustAnchors {
+        let (certificate, details) = certificate::read(pem.as_bytes()).unwrap();
+        TrustAnchors {
+            anchors: vec![TrustAnchor {
+                id: details.sha256_thumbprint.clone(),
+                name: "Test CA".to_string(),
+                source: TrustAnchorSource::Added { url: None },
+                enabled: true,
+                certificate,
+                details,
+            }],
+            pending: None,
+        }
+    }
+
     fn curated_anchor(id: &str, enabled_by_default: bool) -> TrustAnchor {
         TrustAnchor {
             id: id.to_string(),

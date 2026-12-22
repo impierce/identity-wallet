@@ -8,7 +8,7 @@ use crate::state::{
         validate_linked_verifiable_presentations::LinkedVerifiableCredentialData,
     },
     qr_code::reducers::accept_connection::EcosystemsUnavailable,
-    user_prompt::EcosystemProfile,
+    user_prompt::{ClientMetadata, EcosystemProfile},
 };
 
 use super::{
@@ -17,7 +17,6 @@ use super::{
 };
 
 use crate::identity::{ConnectionKey, Proof, ProofMethod};
-use crate::state::user_prompt::ClientMetadata;
 use log::info;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -32,23 +31,55 @@ impl Connections {
         Self(Vec::new())
     }
 
-    /// The index of the connection to the party with `key` and `proofs`: the one with the same key, or else one with an
-    /// identity of the same proofs, such as a connection still keyed by the DID it was stored under before `AppState`
-    /// version 2.
+    /// The index of the connection to the party with `key`, `entity_id` and `proofs`: among the connections with the
+    /// same key, or else among those with an identity of the same proofs (such as a connection still keyed by the DID
+    /// it was stored under before `AppState` version 2), the one [`Self::of_entity`] picks.
     ///
     /// The DID that signs the credentials of an unverified issuer (`credential_signature`) is bound to the issuer's DNS
     /// name, so it finds no connection under another key: two unverified issuers that sign with the same DID stay two
     /// connections. It only finds a connection stored before `AppState` version 2, which recorded that DID.
-    pub fn position(&self, key: &ConnectionKey, proofs: &[Proof]) -> Option<usize> {
-        self.0.iter().position(|connection| &connection.key == key).or_else(|| {
-            self.0.iter().position(|connection| {
-                connection.proofs.iter().any(|stored| {
-                    proofs
-                        .iter()
-                        .any(|proof| proof.identity == stored.identity && Self::may_match(stored, proof))
-                })
+    pub fn position(&self, key: &ConnectionKey, entity_id: Option<&str>, proofs: &[Proof]) -> Option<usize> {
+        let same_key = self
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, connection)| &connection.key == key);
+        let same_identity = self.0.iter().enumerate().filter(|(_, connection)| {
+            connection.proofs.iter().any(|stored| {
+                proofs
+                    .iter()
+                    .any(|proof| proof.identity == stored.identity && Self::may_match(stored, proof))
             })
-        })
+        });
+        Self::of_entity(same_key, entity_id).or_else(|| Self::of_entity(same_identity, entity_id))
+    }
+
+    /// The connection among `candidates` an interaction with the Entity Identifier `entity_id` belongs to (ADR 0006):
+    /// the tenants of a multi-tenant agent share a DNS name and may sign with one DID, and each is a connection of its
+    /// own.
+    ///
+    /// - With an Entity Identifier: the connection with that Entity Identifier, else one without (stored before it was
+    ///   recorded, or met as a verifier), which the issuer then takes over.
+    /// - Without one (a verifier identified by a DID, a SIOPv2 relying party): the most recently used connection.
+    fn of_entity<'a>(
+        candidates: impl Iterator<Item = (usize, &'a Connection)>,
+        entity_id: Option<&str>,
+    ) -> Option<usize> {
+        let candidates: Vec<_> = candidates.collect();
+        match entity_id {
+            Some(entity_id) => candidates
+                .iter()
+                .find(|(_, connection)| connection.entity_id.as_deref() == Some(entity_id))
+                .or_else(|| candidates.iter().find(|(_, connection)| connection.entity_id.is_none()))
+                .map(|(index, _)| *index),
+            None => candidates
+                .into_iter()
+                .reduce(|latest, candidate| match used_later(candidate.1, latest.1) {
+                    true => candidate,
+                    false => latest,
+                })
+                .map(|(index, _)| index),
+        }
     }
 
     /// Whether `proof` may find a connection with `stored` under another key, see [`Connections::position`].
@@ -61,10 +92,15 @@ impl Connections {
         }
     }
 
+    /// The index of the connection to the party of `client_metadata`, see [`Connections::position`].
+    pub fn position_of(&self, client_metadata: &ClientMetadata) -> Option<usize> {
+        let key = client_metadata.connection_key()?;
+        self.position(&key, client_metadata.entity_id.as_deref(), &client_metadata.proofs)
+    }
+
     /// The connection to the party of `client_metadata`, see [`Connections::position`].
     pub fn find(&self, client_metadata: &ClientMetadata) -> Option<&Connection> {
-        let key = client_metadata.connection_key()?;
-        self.position(&key, &client_metadata.proofs).map(|index| &self.0[index])
+        self.position_of(client_metadata).map(|index| &self.0[index])
     }
 
     /// Inserts a new connection into the list of connections if it does not already exist. If it does exist, refreshes
@@ -73,7 +109,7 @@ impl Connections {
     ///
     /// A connection has at least one proof, so a counterparty without one (an unverified OID4VCI issuer before its
     /// credential was verified, see ADR 0005) cannot become a connection. The connection's key and proofs are replaced by
-    /// the ones just verified.
+    /// the ones just verified, unless it stays an issuer's ([`Connection::stays_issuers`]).
     pub fn update_last_interaction_or_insert_new(
         &mut self,
         pending_connection_data: &PendingConnectionData,
@@ -92,26 +128,33 @@ impl Connections {
         };
 
         // We use indexing here to avoid ending up with the Option return of get/get_mut even though push never fails, in turn avoiding error handling on something that actually cannot fail.
-        let connection_index = if let Some(index) = self.position(&key, proofs) {
+        let connection_index = if let Some(index) = self.position(&key, client_metadata.entity_id.as_deref(), proofs) {
             info!("Updating existing connection: {name}, {url}, {key}");
             let connection = &mut self.0[index];
-            // The `id` is kept even if the name or url changed, since history events and credentials refer to it.
-            connection.name = name.to_string();
-            connection.url = url.to_string();
-            connection.key = key;
-            connection.proofs = proofs.clone();
-            connection.domain_validation = pending_connection_data.domain_validation.clone();
-            connection.linked_verifiable_presentations =
-                pending_connection_data.linked_verifiable_presentations.clone();
-            connection.update_ecosystems(
-                pending_connection_data.ecosystems.clone(),
-                pending_connection_data.ecosystems_check.clone(),
-            );
+            // A verifier with the DID of an issuer knows no Entity Identifier, and its ecosystems were looked up at its
+            // URL: the connection stays the issuer's, with its key, proofs, Entity Identifier, display data and the
+            // ecosystems found at it. With issuers sharing the DID, the verifier would otherwise rename whichever was
+            // used last.
+            if !connection.stays_issuers(client_metadata) {
+                // The `id` is kept even if the name or url changed, since history events and credentials refer to it.
+                connection.name = name.to_string();
+                connection.url = url.to_string();
+                connection.key = key;
+                connection.proofs = proofs.clone();
+                connection.domain_validation = pending_connection_data.domain_validation.clone();
+                connection.linked_verifiable_presentations =
+                    pending_connection_data.linked_verifiable_presentations.clone();
+                connection.entity_id = client_metadata.entity_id.clone();
+                connection.update_ecosystems(
+                    pending_connection_data.ecosystems.clone(),
+                    pending_connection_data.ecosystems_check.clone(),
+                );
+            }
             connection.update_last_interaction_time();
             index
         } else {
             info!("Inserting new connection: {name}, {url}, {key}");
-            self.0.push(Connection::new(
+            let mut connection = Connection::new(
                 name.to_string(),
                 url.to_string(),
                 key,
@@ -119,10 +162,13 @@ impl Connections {
                 pending_connection_data.domain_validation.clone(),
                 pending_connection_data.linked_verifiable_presentations.clone(),
                 pending_connection_data.ecosystems.clone(),
-            ));
-            let index = self.0.len() - 1;
-            self.0[index].ecosystems_check = pending_connection_data.ecosystems_check.clone();
-            index
+            );
+            connection.ecosystems_check = pending_connection_data.ecosystems_check.clone();
+            if let Some(entity_id) = &client_metadata.entity_id {
+                connection.set_entity_id_of_new(entity_id);
+            }
+            self.0.push(connection);
+            self.0.len() - 1
         };
 
         Ok(&mut self.0[connection_index])
@@ -145,7 +191,8 @@ pub struct Connection {
     pub id: String,
     pub name: String,
     pub url: String,
-    /// What the connection is found by: the party's DNS name, or its DID when only that is verified (ADR 0004).
+    /// What the connection is found by: the party's Entity Identifier or DNS name, or its DID when only that is
+    /// verified (ADR 0004).
     pub key: ConnectionKey,
     /// The identities of the party the wallet has verified, and how (ADR 0004). Stored as `did` before `AppState`
     /// version 2.
@@ -164,6 +211,13 @@ pub struct Connection {
     #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ecosystems_check: Option<EcosystemsCheck>,
+    /// The OpenID Federation Entity Identifier `ecosystems` are resolved from (`ClientMetadata::entity_id`). Absent
+    /// for verifiers identified by a DID, and for issuers stored before it was recorded: `url` is used instead. Tells
+    /// apart connections with the same `key` ([`Connections::position`], ADR 0006), and part of the id of a
+    /// connection created with it.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
     #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain_validation: Option<(ValidationStatus, String)>, // The String represents the last_validated timestamp
@@ -173,7 +227,21 @@ pub struct Connection {
     pub last_shared_credentials: HashMap<String, Vec<String>>,
 }
 
+/// Whether `candidate` was used after `latest`, by `last_interacted`. A time that does not parse counts as earlier.
+fn used_later(candidate: &Connection, latest: &Connection) -> bool {
+    let time = |connection: &Connection| chrono::DateTime::parse_from_rfc3339(&connection.last_interacted).ok();
+    time(candidate) > time(latest)
+}
+
 impl Connection {
+    /// Sets the Entity Identifier of a connection just created, and makes it part of its id: the tenants of one agent
+    /// can share a DID, a name and a URL (the host), and must not share an id.
+    fn set_entity_id_of_new(&mut self, entity_id: &str) {
+        self.id = sha256::digest(serde_json::json!([self.name, self.url, self.key.to_string(), entity_id]).to_string())
+            .to_string();
+        self.entity_id = Some(entity_id.to_string());
+    }
+
     pub fn new(
         name: String,
         url: String,
@@ -184,9 +252,10 @@ impl Connection {
         ecosystems: Option<Vec<EcosystemProfile>>,
     ) -> Self {
         // TODO(ngdil): Temporary solution to support NGDIL demo, replace with different unique identifier to distinguish connection
-        // The key is part of the hash: two connections with the same name and URL but different keys (verifiers with
-        // different DIDs) must not share an id. The fields are hashed as a JSON array, so that no two triples give the
-        // same bytes. Stored connections keep their ids.
+        // The key is part of the hash (and an issuer's Entity Identifier, added by `set_entity_id_of_new`): two
+        // connections with the same name and URL but different keys (verifiers with different DIDs) must not share an
+        // id. The fields are hashed as a JSON array, so that no two tuples give the same bytes. Stored connections keep
+        // their ids.
         let id = sha256::digest(serde_json::json!([name, url, key.to_string()]).to_string()).to_string();
         let current_datetime = DateUtils::new_date_string();
         Self {
@@ -201,9 +270,16 @@ impl Connection {
             linked_verifiable_presentations,
             ecosystems,
             ecosystems_check: None,
+            entity_id: None,
             domain_validation,
             last_shared_credentials: HashMap::new(),
         }
+    }
+
+    /// Whether the connection stays an issuer's when a counterparty with `client_metadata` interacts under its DID: a
+    /// verifier knows no Entity Identifier, so it changes neither the issuer's display data nor its logo.
+    pub fn stays_issuers(&self, client_metadata: &ClientMetadata) -> bool {
+        client_metadata.entity_id.is_none() && self.entity_id.is_some()
     }
 
     pub fn update_last_interaction_time(&mut self) {
@@ -304,6 +380,7 @@ mod tests {
                 connection_url: url.to_string(),
                 redirect_uri: None,
                 proofs,
+                entity_id: None,
             },
             domain_validation: None,
             linked_verifiable_presentations: None,
@@ -317,6 +394,186 @@ mod tests {
             .0
             .iter()
             .any(|connection| connection.proofs.iter().any(|proof| &proof.identity == identity))
+    }
+
+    /// An issuer verified with the DID document `did` serves at its DNS name, with the Entity Identifier `entity_id`.
+    fn issuer(url: &str, name: &str, did: &str, entity_id: Option<&str>) -> PendingConnectionData {
+        let mut issuer = pending_connection_data_with(
+            url,
+            name,
+            vec![Proof::new(
+                Identity::did(did).unwrap(),
+                ProofMethod::WellKnownDidDocument,
+            )],
+        );
+        issuer.client_metadata.entity_id = entity_id.map(str::to_string);
+        issuer
+    }
+
+    #[test]
+    fn an_issuer_entity_id_is_kept_when_the_same_did_verifies() {
+        let mut connections = Connections::new();
+        let did = "did:web:agent.example";
+        let mut issuer = issuer(
+            "https://agent.example",
+            "Issuer",
+            did,
+            Some("https://agent.example/tenants/a"),
+        );
+        issuer.ecosystems = Some(vec![]);
+
+        connections.update_last_interaction_or_insert_new(&issuer).unwrap();
+        assert_eq!(
+            connections.0[0].entity_id.as_deref(),
+            Some("https://agent.example/tenants/a")
+        );
+
+        // As a verifier, the same DID comes with no Entity Identifier, and ecosystems looked up at its URL.
+        connections
+            .update_last_interaction_or_insert_new(&pending_connection_data(
+                "https://agent.example",
+                "Issuer",
+                Identity::did(did).unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(connections.0.len(), 1);
+        assert_eq!(
+            connections.0[0].entity_id.as_deref(),
+            Some("https://agent.example/tenants/a")
+        );
+        assert_eq!(connections.0[0].ecosystems, Some(vec![]));
+        // The key and proofs stay the issuer's too.
+        assert_eq!(connections.0[0].key, ConnectionKey::Domain("agent.example".to_string()));
+        assert_eq!(connections.0[0].proofs, issuer.client_metadata.proofs);
+    }
+
+    fn tenant(name: &str, entity_id: Option<&str>) -> PendingConnectionData {
+        issuer("https://agent.example", name, "did:web:agent.example", entity_id)
+    }
+
+    /// A verifier signing its requests with `did`.
+    fn verifier(did: &str) -> PendingConnectionData {
+        pending_connection_data("https://agent.example", "Verifier", Identity::did(did).unwrap())
+    }
+
+    fn verifier_position(connections: &Connections, did: &str) -> Option<usize> {
+        connections.position_of(&verifier(did).client_metadata)
+    }
+
+    #[test]
+    fn issuers_sharing_a_did_are_connections_of_their_own() {
+        let mut connections = Connections::new();
+        let mut tenant_a = tenant("Tenant", Some("https://agent.example/tenants/a"));
+        tenant_a.ecosystems = Some(vec![ecosystem("A")]);
+        let mut tenant_b = tenant("Tenant", Some("https://agent.example/tenants/b"));
+        tenant_b.ecosystems = Some(vec![ecosystem("B")]);
+
+        let a = connections
+            .update_last_interaction_or_insert_new(&tenant_a)
+            .unwrap()
+            .clone();
+        let b = connections
+            .update_last_interaction_or_insert_new(&tenant_b)
+            .unwrap()
+            .clone();
+
+        assert_eq!(connections.0.len(), 2);
+        // Same name, URL (the host) and DID: the Entity Identifier keeps the ids apart.
+        assert_ne!(a.id, b.id);
+        assert_eq!(
+            connections.0[0].entity_id.as_deref(),
+            Some("https://agent.example/tenants/a")
+        );
+        assert_eq!(connections.0[0].ecosystems, Some(vec![ecosystem("A")]));
+        assert_eq!(
+            connections.0[1].entity_id.as_deref(),
+            Some("https://agent.example/tenants/b")
+        );
+
+        // Tenant A again: its own connection, tenant B's untouched.
+        let mut renamed_a = tenant("Tenant A", Some("https://agent.example/tenants/a"));
+        renamed_a.ecosystems = Some(vec![]);
+        let again = connections
+            .update_last_interaction_or_insert_new(&renamed_a)
+            .unwrap()
+            .clone();
+        assert_eq!(again.id, a.id);
+        assert_eq!(connections.0.len(), 2);
+        assert_eq!(connections.0[0].name, "Tenant A");
+        assert_eq!(connections.0[1].name, "Tenant");
+        assert_eq!(connections.0[1].ecosystems, Some(vec![ecosystem("B")]));
+        assert_eq!(
+            connections
+                .find(&tenant("B", Some("https://agent.example/tenants/b")).client_metadata)
+                .map(|connection| &connection.id),
+            Some(&b.id)
+        );
+    }
+
+    #[test]
+    fn a_connection_without_entity_id_is_taken_over_by_the_first_issuer_under_its_did() {
+        let mut connections = Connections::new();
+        // Stored before the Entity Identifier was recorded.
+        let stored = connections
+            .update_last_interaction_or_insert_new(&tenant("Tenant", None))
+            .unwrap()
+            .clone();
+
+        let taken_over = connections
+            .update_last_interaction_or_insert_new(&tenant("Tenant", Some("https://agent.example/tenants/a")))
+            .unwrap()
+            .clone();
+        assert_eq!(taken_over.id, stored.id);
+        assert_eq!(taken_over.entity_id.as_deref(), Some("https://agent.example/tenants/a"));
+
+        connections
+            .update_last_interaction_or_insert_new(&tenant("Tenant", Some("https://agent.example/tenants/b")))
+            .unwrap();
+        assert_eq!(connections.0.len(), 2);
+        assert_ne!(connections.0[1].id, stored.id);
+    }
+
+    #[test]
+    fn a_verifier_sharing_the_did_of_issuers_is_their_most_recently_used_connection() {
+        let mut connections = Connections::new();
+        connections
+            .update_last_interaction_or_insert_new(&tenant("A", Some("https://agent.example/tenants/a")))
+            .unwrap();
+        connections
+            .update_last_interaction_or_insert_new(&tenant("B", Some("https://agent.example/tenants/b")))
+            .unwrap();
+        connections.0[0].last_interacted = "2026-01-02T00:00:00+00:00".to_string();
+        connections.0[1].last_interacted = "2026-01-01T00:00:00.5+00:00".to_string();
+
+        assert_eq!(verifier_position(&connections, "did:web:agent.example"), Some(0));
+        let connection = connections
+            .update_last_interaction_or_insert_new(&verifier("did:web:agent.example"))
+            .unwrap()
+            .clone();
+        assert_eq!(connections.0.len(), 2);
+        assert_eq!(connection.id, connections.0[0].id);
+        // The connection stays the issuer's, as for a single issuer: its Entity Identifier, its name and its key.
+        assert_eq!(connection.entity_id.as_deref(), Some("https://agent.example/tenants/a"));
+        assert_eq!(connection.name, "A");
+        assert_eq!(connection.key, ConnectionKey::Domain("agent.example".to_string()));
+        assert_ne!(connection.last_interacted, "2026-01-02T00:00:00+00:00");
+        assert!(connection.stays_issuers(&verifier("did:web:agent.example").client_metadata));
+        assert!(!connection.stays_issuers(&tenant("A", Some("https://agent.example/tenants/a")).client_metadata));
+        assert_eq!(connections.0[1].name, "B");
+
+        // Fractions of seconds and other offsets compare as times, not as text.
+        connections.0[0].last_interacted = "2026-01-01T00:00:00+00:00".to_string();
+        connections.0[1].last_interacted = "2026-01-01T01:00:00.5+02:00".to_string();
+        assert_eq!(verifier_position(&connections, "did:web:agent.example"), Some(0));
+        connections.0[1].last_interacted = "2026-01-01T00:00:00.5+00:00".to_string();
+        assert_eq!(verifier_position(&connections, "did:web:agent.example"), Some(1));
+        assert_eq!(verifier_position(&connections, "did:web:other.example"), None);
+
+        // On a tie the first wins; a time that does not parse counts as earlier.
+        connections.0[1].last_interacted = connections.0[0].last_interacted.clone();
+        assert_eq!(verifier_position(&connections, "did:web:agent.example"), Some(0));
+        connections.0[0].last_interacted = "not a time".to_string();
+        assert_eq!(verifier_position(&connections, "did:web:agent.example"), Some(1));
     }
 
     #[test]
@@ -547,6 +804,127 @@ mod tests {
 
         assert_eq!(updated.id, id);
         assert_eq!(connections.0.len(), 1);
+    }
+
+    #[test]
+    fn the_id_of_a_connection_with_a_did_is_as_before() {
+        let connection = Connection::new(
+            "Example".to_string(),
+            "https://example.com".to_string(),
+            ConnectionKey::Did("did:example:123".to_string()),
+            vec![],
+            None,
+            None,
+            None,
+        );
+
+        let id = sha256::digest(serde_json::json!(["Example", "https://example.com", "did:example:123"]).to_string());
+        assert_eq!(connection.id, id);
+    }
+
+    /// A verifier identified by its Entity Identifier, verified with its Entity Configuration (ADR 0007).
+    fn federation_verifier(entity_id: &str) -> PendingConnectionData {
+        let mut verifier = pending_connection_data_with(
+            "https://verifier.example",
+            "Verifier",
+            vec![Proof::new(
+                Identity::EntityId(entity_id.to_string()),
+                ProofMethod::EntityConfiguration,
+            )],
+        );
+        verifier.client_metadata.entity_id = Some(entity_id.to_string());
+        verifier
+    }
+
+    #[test]
+    fn a_verifier_identified_by_its_entity_id_is_a_connection_keyed_by_it() {
+        let mut connections = Connections::new();
+        let verifier = federation_verifier("https://verifier.example");
+
+        let connection = connections
+            .update_last_interaction_or_insert_new(&verifier)
+            .unwrap()
+            .clone();
+        assert_eq!(
+            connection.key,
+            ConnectionKey::EntityId("https://verifier.example".to_string())
+        );
+        assert_eq!(connection.entity_id.as_deref(), Some("https://verifier.example"));
+        assert_eq!(
+            connections
+                .find(&verifier.client_metadata)
+                .map(|connection| &connection.id),
+            Some(&connection.id)
+        );
+
+        // Again: the same connection.
+        let again = connections
+            .update_last_interaction_or_insert_new(&verifier)
+            .unwrap()
+            .clone();
+        assert_eq!(again.id, connection.id);
+        assert_eq!(connections.0.len(), 1);
+
+        // Another Entity Identifier, or an issuer with a DID and the same Entity Identifier: other connections.
+        connections
+            .update_last_interaction_or_insert_new(&federation_verifier("https://verifier.example/other"))
+            .unwrap();
+        let issuer = connections
+            .update_last_interaction_or_insert_new(&issuer(
+                "https://verifier.example",
+                "Verifier",
+                "did:web:verifier.example",
+                Some("https://verifier.example"),
+            ))
+            .unwrap()
+            .clone();
+        assert_eq!(connections.0.len(), 3);
+        assert_ne!(issuer.id, connection.id);
+        assert_eq!(
+            connections
+                .find(&verifier.client_metadata)
+                .map(|connection| &connection.id),
+            Some(&connection.id)
+        );
+    }
+
+    #[test]
+    fn an_entity_id_alone_identifies_nobody() {
+        let mut connections = Connections::new();
+        connections
+            .update_last_interaction_or_insert_new(&federation_verifier("https://verifier.example"))
+            .unwrap();
+        // An unverified issuer has an Entity Identifier and no proof (ADR 0005).
+        let mut unverified = federation_verifier("https://verifier.example");
+        unverified.client_metadata.proofs = vec![];
+
+        assert!(connections.update_last_interaction_or_insert_new(&unverified).is_err());
+        assert_eq!(connections.0.len(), 1);
+    }
+
+    #[test]
+    fn a_connection_of_a_federation_verifier_is_stored_with_its_entity_id() {
+        let mut connections = Connections::new();
+        let connection = connections
+            .update_last_interaction_or_insert_new(&federation_verifier("https://verifier.example"))
+            .unwrap()
+            .clone();
+
+        let stored = serde_json::to_value(&connection).unwrap();
+        assert_eq!(
+            stored["key"],
+            serde_json::json!({ "entity_id": "https://verifier.example" })
+        );
+        assert_eq!(
+            stored["proofs"],
+            serde_json::json!([{
+                "identity": "openid_federation:https://verifier.example",
+                "method": "entity_configuration"
+            }])
+        );
+        let read: Connection = serde_json::from_value(stored).unwrap();
+        assert_eq!(read.key, connection.key);
+        assert_eq!(read.proofs, connection.proofs);
     }
 
     fn ecosystem(name: &str) -> EcosystemProfile {

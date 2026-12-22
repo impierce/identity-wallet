@@ -76,7 +76,7 @@ Each branch can live in its own checkout (a git worktree next to this repository
 checkouts can run at the same time.
 
 ```sh
-# Create ../identity-wallet-<branch> for an existing or new branch (new branches start from origin/dev, or --from).
+# Create ../identity-wallet-<branch> for an existing or new branch (new branches start from origin/main, or --from).
 # Copies unime/.env and identity-wallet/.env from this checkout, runs pnpm install and generates the icons.
 pnpm checkout:branch feat/my-feature
 
@@ -280,7 +280,7 @@ external action. A successful local build is not by itself approval to release.
 
 ### Commit messages and PR titles
 
-PRs are squash-merged: PR title becomes commit message on `dev`. Same style for both.
+PRs are squash-merged: PR title becomes commit message on `main`. Same style for both.
 
 - Format: `<type>(<scope>): <subject>`, [Conventional Commits](https://www.conventionalcommits.org/)
 - Types: `build`, `chore`, `ci`, `docs`, `feat`, `fix`, `perf`, `refactor`, `revert`, `style`, `test`
@@ -340,6 +340,10 @@ The code that reads the variable is behind `#[cfg(debug_assertions)]`: keep it o
 
 A debug build trusts the CA certificates in the PEM file `UNIME_EXTRA_CA_CERTS` names on top of the pinned
 `webpki-roots`, for local test servers with a test CA (`docs/debugging.md`). The code is behind
+`#[cfg(debug_assertions)]`: keep it out of release builds.
+
+A debug build also adds the CA certificates in the PEM file `UNIME_TRUST_ANCHORS` names to the trust anchors of X.509
+identities (`AppState::x509_trust_anchors`, `docs/debugging.md`), without storing them. The code is behind
 `#[cfg(debug_assertions)]`: keep it out of release builds.
 
 Release builds log at INFO; DEBUG is only available in debug builds. In debug builds, state updates are written to

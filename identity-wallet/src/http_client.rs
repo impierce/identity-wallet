@@ -67,15 +67,35 @@ pub fn get_http_client_builder() -> reqwest::ClientBuilder {
 ///
 /// It has no timeout for a whole request, like that default client: the library retries a request that times out,
 /// and a slow token or credential request must not be sent twice. The time limit of an action bounds the request.
+///
+/// The library sends these requests to URLs a remote party supplies (a credential offer, an authorization request,
+/// metadata), so the client has the guards of the public-destination client: it follows no redirect and connects
+/// only to public addresses, see [`openid4vc_http_client_builder`].
 pub fn get_openid4vc_http_client() -> Client {
     OPENID4VC_HTTP_CLIENT
         .get_or_init(|| {
             // No `Client::new()` fallback: it drops the pinned `webpki-roots` anchors (#746).
-            http_client_builder(plain_http_allowed())
+            openid4vc_http_client_builder(private_destinations_allowed(), env_proxy_hosts())
                 .build()
                 .expect("HTTP client with pinned roots could not be built")
         })
         .clone()
+}
+
+/// The builder of [`get_openid4vc_http_client`]:
+/// - **No redirect is followed**, as by the library's own default client: a redirect could lead a request, and what it
+///   carries, to an address the remote party's URL never named.
+/// - **Public addresses only** for host names, see [`PublicAddressResolver`]; `allow_private` lifts that, and
+///   `proxy_hosts` names the proxies exempt from it.
+///
+/// An IP literal never reaches a resolver, so a URL with a private IP address is not refused here.
+fn openid4vc_http_client_builder(allow_private: bool, proxy_hosts: Vec<String>) -> reqwest::ClientBuilder {
+    http_client_builder(plain_http_allowed())
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(PublicAddressResolver {
+            allow_private,
+            proxy_hosts,
+        })
 }
 
 /// Returns a globally shared HTTP client configured with `webpki-roots` TLS, which retries transient failures up to
@@ -147,6 +167,7 @@ const NON_PUBLIC_ADDRESS: &str = "URL resolves to a non-public address";
 const REDIRECT_WITHOUT_LOCATION: &str = "redirect without a usable location";
 const REDIRECT_TO_UNPARSEABLE_LOCATION: &str = "redirect to an unparseable location";
 const TOO_MANY_REDIRECTS: &str = "too many redirects";
+const REDIRECT_TO_ANOTHER_ORIGIN: &str = "redirect to another origin";
 const HOST_NOT_RESOLVED: &str = "URL host could not be resolved";
 
 /// Whether [`fetch_public_destination`] failed because it refuses to request the URL, which it keeps refusing, rather
@@ -161,6 +182,7 @@ pub fn is_refused_destination(err: &AppError) -> bool {
             REDIRECT_WITHOUT_LOCATION,
             REDIRECT_TO_UNPARSEABLE_LOCATION,
             TOO_MANY_REDIRECTS,
+            REDIRECT_TO_ANOTHER_ORIGIN,
         ]
         .contains(reason)
     )
@@ -168,8 +190,13 @@ pub fn is_refused_destination(err: &AppError) -> bool {
 
 /// Requests a remote-supplied `url`, following redirects by hand so each hop passes
 /// [`assert_public_destination`] first. `reqwest`'s redirect policy is synchronous and cannot resolve a host.
-pub async fn fetch_public_destination(mut url: Url) -> Result<reqwest::Response, AppError> {
+pub async fn fetch_public_destination(url: Url) -> Result<reqwest::Response, AppError> {
+    fetch_public_destination_following(url, false).await
+}
+
+async fn fetch_public_destination_following(mut url: Url, within_origin: bool) -> Result<reqwest::Response, AppError> {
     let client = get_public_destination_http_client().await?;
+    let origin = url.origin();
 
     for _ in 0..=MAX_REDIRECTS {
         assert_public_destination(&url).await?;
@@ -188,6 +215,9 @@ pub async fn fetch_public_destination(mut url: Url) -> Result<reqwest::Response,
         url = url
             .join(location)
             .map_err(|_| AppError::DownloadAborted(REDIRECT_TO_UNPARSEABLE_LOCATION))?;
+        if within_origin && url.origin() != origin {
+            return Err(AppError::DownloadAborted(REDIRECT_TO_ANOTHER_ORIGIN));
+        }
     }
 
     Err(AppError::DownloadAborted(TOO_MANY_REDIRECTS))
@@ -257,6 +287,26 @@ async fn post_to_public_destination(
     }
 }
 
+/// The largest error response [`PublicDestinationHttpClient`] reads, as `openid-federation`'s own client does: room for
+/// a federation error response, not for an arbitrary error document.
+const MAX_ERROR_BODY_SIZE: usize = 64 * 1024;
+
+/// Reads the body of a response with a status other than 2xx, at most [`MAX_ERROR_BODY_SIZE`] bytes.
+///
+/// `FederationClient` turns the status into an error and reads the federation error response from the body. A longer
+/// body, or one that fails to read, yields an empty body, so the status is still reported; a truncated prefix is never
+/// returned, since it could still parse as an error response.
+async fn read_error_body(response: &mut reqwest::Response) -> String {
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if body.len() + chunk.len() <= MAX_ERROR_BODY_SIZE => body.extend_from_slice(&chunk),
+            Ok(Some(_)) | Err(_) => return String::new(),
+            Ok(None) => return String::from_utf8_lossy(&body).into_owned(),
+        }
+    }
+}
+
 /// An `openid-federation` HTTP client that only requests public destinations, see [`fetch_public_destination`].
 ///
 /// Entity identifiers, authority hints and federation endpoints all come from remote entity configurations, and the
@@ -265,8 +315,42 @@ pub struct PublicDestinationHttpClient;
 
 #[async_trait]
 impl HttpClient for PublicDestinationHttpClient {
-    async fn fetch_text(&self, url: Url) -> FederationResult<String> {
-        let response = fetch_public_destination(url.clone()).await.map_err(|err| match err {
+    async fn get(&self, url: Url) -> FederationResult<openid_federation::HttpResponse> {
+        fetch_federation_response(url, false).await
+    }
+}
+
+/// An `openid-federation` HTTP client for resolving one entity, as [`PublicDestinationHttpClient`], but refusing a
+/// redirect to another origin, so an Entity Configuration is the one its Entity Identifier's origin serves. It answers
+/// a URL it has fetched with the same response, so every step of one resolution reads the same documents.
+#[derive(Default)]
+pub struct EntityResolutionHttpClient {
+    responses: std::sync::Mutex<std::collections::HashMap<Url, openid_federation::HttpResponse>>,
+}
+
+#[async_trait]
+impl HttpClient for EntityResolutionHttpClient {
+    async fn get(&self, url: Url) -> FederationResult<openid_federation::HttpResponse> {
+        if let Some(response) = self
+            .responses
+            .lock()
+            .ok()
+            .and_then(|responses| responses.get(&url).cloned())
+        {
+            return Ok(response);
+        }
+        let response = fetch_federation_response(url.clone(), true).await?;
+        if let Ok(mut responses) = self.responses.lock() {
+            responses.entry(url).or_insert_with(|| response.clone());
+        }
+        Ok(response)
+    }
+}
+
+async fn fetch_federation_response(url: Url, within_origin: bool) -> FederationResult<openid_federation::HttpResponse> {
+    let mut response = fetch_public_destination_following(url.clone(), within_origin)
+        .await
+        .map_err(|err| match err {
             AppError::DownloadFailed(err) => FederationError::Http(err),
             AppError::DownloadAborted(reason) => {
                 FederationError::EntityResolution(format!("Refused to fetch {url}: {reason}"))
@@ -274,15 +358,23 @@ impl HttpClient for PublicDestinationHttpClient {
             err => FederationError::EntityResolution(format!("Failed to fetch {url}: {err}")),
         })?;
 
-        if !response.status().is_success() {
-            return Err(FederationError::EntityResolution(format!(
-                "Failed to fetch response from {url}: HTTP {}",
-                response.status()
-            )));
-        }
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let body = if status.is_success() {
+        response.text().await?
+    } else {
+        read_error_body(&mut response).await
+    };
 
-        response.text().await.map_err(FederationError::from)
-    }
+    Ok(openid_federation::HttpResponse::new(
+        status.as_u16(),
+        content_type,
+        body,
+    ))
 }
 
 /// The largest response [`IdentityKitHttpClient`] reads, as identity-kit's own client does: far above any DID
@@ -587,6 +679,54 @@ mod tests {
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
+    #[tokio::test]
+    async fn the_openid4vc_client_connects_only_to_public_addresses() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let url = Url::parse(&format!("http://localhost:{}/", server.address().port())).unwrap();
+        let client = |allow_private| {
+            openid4vc_http_client_builder(allow_private, Vec::new())
+                .no_proxy()
+                .build()
+                .unwrap()
+        };
+
+        assert!(client(false).get(url.clone()).send().await.is_err());
+        assert!(client(true).get(url).send().await.unwrap().status().is_success());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_openid4vc_client_follows_no_redirect() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(307).insert_header("location", "/elsewhere"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/elsewhere"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let response = openid4vc_http_client_builder(true, Vec::new())
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("{}/token", server.uri()))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status().as_u16(), 307);
+    }
+
     /// reqwest connects to a proxy through the same resolver, so the proxy's own host must not be filtered, even when it
     /// is private. The destination is left to the proxy.
     #[tokio::test]
@@ -691,9 +831,34 @@ mod tests {
         let url = Url::parse(&format!("{}/moved", server.uri())).unwrap();
 
         assert_eq!(
-            PublicDestinationHttpClient.fetch_text(url).await.unwrap(),
+            PublicDestinationHttpClient.get(url).await.unwrap().body,
             "entity-configuration"
         );
+    }
+
+    #[tokio::test]
+    async fn public_destination_http_client_reads_error_bodies_up_to_the_limit() {
+        let server = MockServer::start().await;
+        let error = r#"{"error":"temporarily_unavailable"}"#;
+        Mock::given(method("GET"))
+            .and(path("/small"))
+            .respond_with(ResponseTemplate::new(503).set_body_string(error))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/large"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("x".repeat(MAX_ERROR_BODY_SIZE + 1)))
+            .mount(&server)
+            .await;
+
+        let small = Url::parse(&format!("{}/small", server.uri())).unwrap();
+        let response = PublicDestinationHttpClient.get(small).await.unwrap();
+        assert_eq!((response.status, response.body.as_str()), (503, error));
+
+        // Too large: the status is kept, the body dropped rather than collected.
+        let large = Url::parse(&format!("{}/large", server.uri())).unwrap();
+        let response = PublicDestinationHttpClient.get(large).await.unwrap();
+        assert_eq!((response.status, response.body.as_str()), (503, ""));
     }
 
     #[tokio::test]
@@ -707,7 +872,60 @@ mod tests {
 
         let url = Url::parse(&format!("{}/loop", server.uri())).unwrap();
 
-        assert!(PublicDestinationHttpClient.fetch_text(url).await.is_err());
+        assert!(PublicDestinationHttpClient.get(url).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn entity_resolution_http_client_refuses_a_redirect_to_another_origin() {
+        let server = MockServer::start().await;
+        let other = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/moved"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/entity-configuration", other.uri()).as_str()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/entity-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("entity-configuration"))
+            .mount(&other)
+            .await;
+        let url = Url::parse(&format!("{}/moved", server.uri())).unwrap();
+
+        let error = EntityResolutionHttpClient::default()
+            .get(url.clone())
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains(REDIRECT_TO_ANOTHER_ORIGIN), "{error}");
+        assert_eq!(
+            PublicDestinationHttpClient.get(url).await.unwrap().body,
+            "entity-configuration"
+        );
+    }
+
+    #[tokio::test]
+    async fn entity_resolution_http_client_follows_a_redirect_within_the_origin_and_fetches_a_url_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/moved"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/entity-configuration"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/entity-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("entity-configuration"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = EntityResolutionHttpClient::default();
+        let url = Url::parse(&format!("{}/moved", server.uri())).unwrap();
+
+        assert_eq!(client.get(url.clone()).await.unwrap().body, "entity-configuration");
+        assert_eq!(client.get(url).await.unwrap().body, "entity-configuration");
     }
 
     #[tokio::test]
@@ -747,7 +965,7 @@ mod tests {
     #[tokio::test]
     async fn public_destination_http_client_rejects_non_http_schemes() {
         let url = Url::parse("file:///etc/passwd").unwrap();
-        assert!(PublicDestinationHttpClient.fetch_text(url).await.is_err());
+        assert!(PublicDestinationHttpClient.get(url).await.is_err());
     }
 
     #[tokio::test]

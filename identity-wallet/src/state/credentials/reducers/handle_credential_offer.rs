@@ -1,6 +1,7 @@
 use crate::logging::url_without_query;
 use crate::state::core_utils::helpers::download_logo;
 use crate::state::core_utils::{ActiveFlow, Oid4vciStage};
+use crate::state::credentials::authorization_server::select_authorization_server;
 use crate::state::credentials::credential_query_matching::{
     ensure_shareable, match_credential_queries, summarize_requested_credentials, with_last_shared,
 };
@@ -23,12 +24,15 @@ use crate::{
         AppState,
     },
 };
-use log::{debug, info};
+use log::{debug, info, warn};
 use oid4vc_core::authorization_request::{AuthorizationRequest, Object};
 use oid4vci::authorization_request::CodeChallengeMethod;
 use oid4vci::InteractionType;
 use oid4vci::{
     authorization_details::{AuthorizationDetailsObject, OpenidCredential},
+    credential_issuer::{
+        credential_issuer_identifier::CredentialIssuerIdentifier, credential_issuer_metadata::CredentialIssuerMetadata,
+    },
     credential_offer::Grants,
     pkce,
 };
@@ -85,7 +89,7 @@ pub async fn handle_credential_offer(state: AppState, action: Action) -> Result<
         debug!("Credential issuer URL: {credential_issuer}");
 
         // Get the credential issuer metadata.
-        let applied = load_verified_credential_issuer_metadata(credential_issuer, &state.trust_anchors.enabled())
+        let applied = load_verified_credential_issuer_metadata(credential_issuer, &state.x509_trust_anchors())
             .await
             .map_err(GetCredentialIssuerMetadataError)?;
         let metadata_signed = applied.signed;
@@ -181,50 +185,24 @@ pub async fn handle_credential_offer(state: AppState, action: Action) -> Result<
                 // continue when UniMe receives the authorization code via during redirection back to the app from the
                 // browser. The frontend will then dispatch the `CodeReceived` action which will continue the flow.
                 } else if let Some(authorization_code) = authorization_code {
-                    let specified_authorization_server = authorization_code.authorization_server.as_ref();
-                    // Check that the specified authorization servers exist in the Credential Issuer Metadata's `authorization_servers` parameter.
-                    if let Some(specified_authorization_server) = specified_authorization_server {
-                        if !credential_issuer_metadata.authorization_servers.is_empty()
-                            && !credential_issuer_metadata
-                                .authorization_servers
-                                .contains(specified_authorization_server)
-                        {
-                            return Err(AppError::UntrustedError(format!(
-                                "The specified authorization server `{specified_authorization_server}` is not an accepted authorization server."
-                            )));
-                        }
-                    }
-
-                    let authorization_server_url = specified_authorization_server
-                        .or_else(|| credential_issuer_metadata.authorization_servers.first())
-                        .cloned()
-                        // Fall back to credential issuer url if no authorization server is specified.
-                        .unwrap_or(credential_issuer_url);
+                    // The authorization server named by the offer must be one of the issuer metadata's, or the
+                    // credential issuer itself when the metadata names none.
+                    let authorization_server_url = select_authorization_server(
+                        authorization_code.authorization_server.as_ref(),
+                        &credential_issuer_metadata,
+                        &credential_issuer_url,
+                    )?;
 
                     // Generate a random 128-byte code verifier (must be between 43 and 128 bytes)
                     let code_verifier = pkce::code_verifier(128);
                     // Generate an encrypted code challenge accordingly
                     let code_challenge = pkce::code_challenge(&code_verifier);
 
-                    let authorization_details: Vec<AuthorizationDetailsObject> = credential_configurations_supported
-                        .keys()
-                        .map(|credential_configuration_id| AuthorizationDetailsObject {
-                            r#type: OpenidCredential::Type,
-                            locations: None,
-                            credential_configuration_id: credential_configuration_id.clone(),
-                            credential_identifiers: None,
-                            // Note: Technically, the Wallet can make use of the `claims` parameter to communicate
-                            // to the Authorization Server that it requires certain claims to be included in the to
-                            // be issued credential (see https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#appendix-B.1-3.2).
-                            // However, in practice at this point, it is unlikely that there are any Authorization
-                            // Servers that support this. Since larger PAR requests (that inlcude the `claims`
-                            // property) may trigger undefined server-side behaviour we choose to omit the `claims`
-                            // property for now until there is a clear use case and support for it.
-                            // In general, the actual use case of the `mandatory` property in the VCI metadata is
-                            // questioned as can be observed in this (inactive) issue: https://github.com/openid/OpenID4VCI/issues/433
-                            claims: None,
-                        })
-                        .collect();
+                    let authorization_details = authorization_details(
+                        credential_configurations_supported.keys(),
+                        credential_issuer,
+                        &credential_issuer_metadata,
+                    );
 
                     let wallet_state = Uuid::new_v4().to_string();
 
@@ -396,22 +374,8 @@ pub async fn handle_credential_offer(state: AppState, action: Action) -> Result<
                             .append_pair("client_id", UNIME_CLIENT_ID)
                             .append_pair("request_uri", &par_response.request_uri.to_string());
 
-                        info!(
-                            "Opening authorization endpoint `{}` in browser",
-                            url_without_query(&authorization_endpoint)
-                        );
                         crate::log_payload!("Authorization URL: {authorization_endpoint}");
-                        let app_handle = state
-                            .core_utils
-                            .app_handle
-                            .clone()
-                            .ok_or(AppError::Error("Tauri app handle is not available".to_string()))?;
-                        app_handle
-                            .opener()
-                            .open_url(authorization_endpoint, None::<&str>)
-                            .map_err(|err| {
-                                AppError::BrowserUnavailableError(format!("Failed to open URL in browser: {err}"))
-                            })?;
+                        open_authorization_endpoint(state.core_utils.app_handle.as_ref(), authorization_endpoint)?;
 
                         drop(state_guard);
                         return Ok(AppState {
@@ -444,4 +408,137 @@ pub async fn handle_credential_offer(state: AppState, action: Action) -> Result<
     }
 
     Ok(state)
+}
+
+/// Debug builds only: with `UNIME_DEV_NO_BROWSER=true`, the authorization endpoint is not opened in the system browser. An
+/// automated test then logs in itself, with the URL from the `log_payload!` line (`LOG_FULL_PAYLOADS=true`), and sends
+/// the code back as the `unime://callback` deep link would (`docs/debugging.md`).
+const NO_BROWSER: &str = "UNIME_DEV_NO_BROWSER";
+
+/// Opens the authorization endpoint in the system browser, unless `UNIME_DEV_NO_BROWSER` is set in a debug build.
+fn open_authorization_endpoint(
+    app_handle: Option<&tauri::AppHandle<crate::command::Runtime>>,
+    authorization_endpoint: url::Url,
+) -> Result<(), AppError> {
+    if crate::logging::debug_flag(NO_BROWSER) {
+        warn!(
+            "Not opening authorization endpoint `{}` in browser: `{NO_BROWSER}` is set",
+            url_without_query(&authorization_endpoint)
+        );
+        return Ok(());
+    }
+    info!(
+        "Opening authorization endpoint `{}` in browser",
+        url_without_query(&authorization_endpoint)
+    );
+    app_handle
+        .ok_or(AppError::Error("Tauri app handle is not available".to_string()))?
+        .opener()
+        .open_url(authorization_endpoint, None::<&str>)
+        .map_err(|err| AppError::BrowserUnavailableError(format!("Failed to open URL in browser: {err}")))
+}
+
+/// The `authorization_details` of the Authorization Request: one `openid_credential` object per offered credential
+/// configuration. When the Issuer metadata names `authorization_servers`, each has `locations` set to the Credential
+/// Issuer Identifier, as received in the offer: "If the Credential Issuer metadata contains an authorization_servers
+/// parameter, the authorization detail's locations common data field MUST be set to the Credential Issuer Identifier
+/// value" (OpenID4VCI 1.0, Section 5.1.1).
+fn authorization_details<'a>(
+    credential_configuration_ids: impl IntoIterator<Item = &'a String>,
+    credential_issuer: &CredentialIssuerIdentifier,
+    credential_issuer_metadata: &CredentialIssuerMetadata,
+) -> Vec<AuthorizationDetailsObject> {
+    let locations =
+        (!credential_issuer_metadata.authorization_servers.is_empty()).then(|| vec![credential_issuer.clone()]);
+    credential_configuration_ids
+        .into_iter()
+        .map(|credential_configuration_id| AuthorizationDetailsObject {
+            r#type: OpenidCredential::Type,
+            locations: locations.clone(),
+            credential_configuration_id: credential_configuration_id.clone(),
+            credential_identifiers: None,
+            // Note: Technically, the Wallet can make use of the `claims` parameter to communicate
+            // to the Authorization Server that it requires certain claims to be included in the to
+            // be issued credential (see https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#appendix-B.1-3.2).
+            // However, in practice at this point, it is unlikely that there are any Authorization
+            // Servers that support this. Since larger PAR requests (that inlcude the `claims`
+            // property) may trigger undefined server-side behaviour we choose to omit the `claims`
+            // property for now until there is a clear use case and support for it.
+            // In general, the actual use case of the `mandatory` property in the VCI metadata is
+            // questioned as can be observed in this (inactive) issue: https://github.com/openid/OpenID4VCI/issues/433
+            claims: None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metadata(credential_issuer: &str, authorization_servers: &[&str]) -> CredentialIssuerMetadata {
+        serde_json::from_value(serde_json::json!({
+            "credential_issuer": credential_issuer,
+            "authorization_servers": authorization_servers,
+            "credential_endpoint": format!("{credential_issuer}/credential"),
+            "credential_configurations_supported": {},
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn locations_name_the_credential_issuer_as_received_when_the_metadata_names_authorization_servers() {
+        let ids = ["cfg-1".to_string(), "cfg-2".to_string()];
+        // Without a path, so a URL would be written with a slash the identifier does not have.
+        let issuer: CredentialIssuerIdentifier = "https://issuer.example".parse().unwrap();
+
+        let details = authorization_details(
+            &ids,
+            &issuer,
+            &metadata("https://issuer.example", &["https://as.example"]),
+        );
+
+        assert_eq!(details.len(), 2);
+        for detail in &details {
+            assert_eq!(detail.locations, Some(vec![issuer.clone()]));
+        }
+        assert_eq!(
+            serde_json::to_value(&details[0]).unwrap()["locations"],
+            serde_json::json!(["https://issuer.example"])
+        );
+    }
+
+    #[test]
+    fn no_locations_when_the_credential_issuer_is_its_own_authorization_server() {
+        let ids = ["cfg-1".to_string()];
+        let issuer: CredentialIssuerIdentifier = "https://issuer.example".parse().unwrap();
+
+        let details = authorization_details(&ids, &issuer, &metadata("https://issuer.example", &[]));
+
+        assert_eq!(details[0].locations, None);
+        assert_eq!(details[0].credential_configuration_id, "cfg-1");
+    }
+
+    #[test]
+    fn opens_browser_unless_no_browser_is_set() {
+        let url: url::Url = "https://as.example.com/authorize?client_id=unime&request_uri=urn:x"
+            .parse()
+            .unwrap();
+
+        // Without the switch, the browser is needed: here there is no app handle to open it with.
+        std::env::remove_var(NO_BROWSER);
+        assert!(matches!(
+            open_authorization_endpoint(None, url.clone()),
+            Err(AppError::Error(message)) if message == "Tauri app handle is not available"
+        ));
+
+        // With it, nothing is opened, and nothing is needed to open it; a release build ignores it.
+        std::env::set_var(NO_BROWSER, "true");
+        let skipped = open_authorization_endpoint(None, url.clone());
+        std::env::set_var(NO_BROWSER, "false");
+        let off = open_authorization_endpoint(None, url);
+        std::env::remove_var(NO_BROWSER);
+
+        assert_eq!(skipped.is_ok(), cfg!(debug_assertions));
+        assert!(off.is_err());
+    }
 }

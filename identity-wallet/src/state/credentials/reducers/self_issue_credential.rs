@@ -354,7 +354,11 @@ mod tests {
             let presented = sd_jwt
                 .clone()
                 .sign_key_binding(
-                    &KeyBinding::new("https://verifier.example", "n-0S6_WzA2Mj", chrono::Utc::now()),
+                    &KeyBinding::new(
+                        "https://verifier.example",
+                        "n-0S6_WzA2Mj",
+                        identity_kit::vc::Timestamp::now(),
+                    ),
                     &signer,
                 )
                 .await
