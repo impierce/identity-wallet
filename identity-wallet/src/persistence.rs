@@ -113,7 +113,8 @@ pub async fn save_state(app_state: &AppState) -> Result<(), AppError> {
     let mut json_app_state = serde_json::to_value(app_state)?;
     json_app_state["credentials"] = serde_json::Value::Array(Vec::new());
 
-    file.write_all(serde_json::to_string(app_state)?.as_bytes()).await?;
+    file.write_all(serde_json::to_string(&json_app_state)?.as_bytes())
+        .await?;
     debug!("state saved to disk");
     Ok(())
 }
