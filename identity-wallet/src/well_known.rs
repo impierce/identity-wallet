@@ -17,6 +17,8 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use crate::http_client::{get_http_client, request_error};
+use crate::logging::url_host;
+use crate::x509::{apply_signed_metadata, AppliedMetadata, InvalidSignedMetadata};
 
 pub const OPENID_CREDENTIAL_ISSUER: &str = "openid-credential-issuer";
 const OAUTH_AUTHORIZATION_SERVER: &str = "oauth-authorization-server";
@@ -100,11 +102,31 @@ pub async fn get_verified_credential_issuer_metadata(
         .map(|applied| applied.metadata)
 }
 
+/// [`get_verified_credential_issuer_metadata`] for a prompt shown before the user agrees to anything: `None` when the
+/// metadata cannot be fetched or read, since the prompt can do without it. Signed metadata that verifies but gives no
+/// valid metadata is an error ([`InvalidSignedMetadata`]), so that the issuer is refused here and not only once the user
+/// has accepted.
+pub async fn get_credential_issuer_metadata_for_prompt(
+    credential_issuer: &CredentialIssuerIdentifier,
+    trust_anchors: &[String],
+) -> anyhow::Result<Option<CredentialIssuerMetadata>> {
+    unless_unavailable(get_verified_credential_issuer_metadata(credential_issuer, trust_anchors).await)
+}
+
+/// `None` for every error but [`InvalidSignedMetadata`].
+fn unless_unavailable<T>(metadata: anyhow::Result<T>) -> anyhow::Result<Option<T>> {
+    match metadata {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.is::<InvalidSignedMetadata>() => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
 /// [`get_verified_credential_issuer_metadata`], with whether the values of a verified `signed_metadata` were applied.
 pub async fn load_verified_credential_issuer_metadata(
     credential_issuer: &CredentialIssuerIdentifier,
     trust_anchors: &[String],
-) -> anyhow::Result<crate::x509::AppliedMetadata> {
+) -> anyhow::Result<AppliedMetadata> {
     let resource = "credential issuer metadata";
     let credential_issuer_url = credential_issuer.url();
     let (metadata, url, status) = fetch_well_known_with(
@@ -120,10 +142,27 @@ pub async fn load_verified_credential_issuer_metadata(
         },
     )
     .await?;
-    let applied = crate::x509::apply_signed_metadata(metadata, &credential_issuer_url, trust_anchors)
+    apply_fetched_metadata(metadata, &url, status, credential_issuer, trust_anchors).await
+}
+
+/// Applies the signed values of `metadata`, served by `url` with `status`, and checks that the result still names
+/// `credential_issuer`: unsigned metadata was checked before, so only signed values can change that.
+async fn apply_fetched_metadata(
+    metadata: Map<String, Value>,
+    url: &Url,
+    status: StatusCode,
+    credential_issuer: &CredentialIssuerIdentifier,
+    trust_anchors: &[String],
+) -> anyhow::Result<AppliedMetadata> {
+    let resource = "credential issuer metadata";
+    let credential_issuer_url = credential_issuer.url();
+    let applied = apply_signed_metadata(metadata, &credential_issuer_url, trust_anchors)
         .await
         .with_context(|| format!("Failed to parse {resource} from {url} (HTTP {status})"))?;
     ensure_credential_issuer(Some(applied.metadata.credential_issuer.as_str()), credential_issuer)
+        .with_context(|| InvalidSignedMetadata {
+            host: url_host(&credential_issuer_url).to_string(),
+        })
         .with_context(|| format!("The {resource} at {url} is not used"))?;
     Ok(applied)
 }
@@ -316,6 +355,49 @@ mod tests {
             parse_credential_issuer_metadata(&signed.to_string()).unwrap(),
             *signed.as_object().unwrap()
         );
+    }
+
+    /// What a prompt gets of metadata of `https://example.com` with `signed` as its signed values.
+    async fn for_prompt(signed: Value, trusted: bool) -> anyhow::Result<Option<CredentialIssuerMetadata>> {
+        let (signed_metadata, trust_anchor) = crate::x509::tests::example_com_signed_metadata(signed);
+        let metadata = json!({
+            "credential_issuer": "https://example.com",
+            "credential_endpoint": "https://example.com/credential",
+            "credential_configurations_supported": {},
+            "signed_metadata": signed_metadata
+        });
+        let trust_anchors = if trusted { vec![trust_anchor] } else { vec![] };
+        let applied = apply_fetched_metadata(
+            metadata.as_object().unwrap().clone(),
+            &url("https://example.com/.well-known/openid-credential-issuer"),
+            StatusCode::OK,
+            &identifier("https://example.com"),
+            &trust_anchors,
+        )
+        .await;
+        unless_unavailable(applied.map(|applied| applied.metadata))
+    }
+
+    #[tokio::test]
+    async fn a_prompt_refuses_signed_metadata_that_verifies_but_gives_no_valid_metadata() {
+        for signed in [
+            json!({ "credential_endpoint": "not a URL" }),
+            json!({ "credential_issuer": "https://other.example" }),
+        ] {
+            let error = for_prompt(signed.clone(), true).await.unwrap_err();
+            assert!(error.is::<InvalidSignedMetadata>(), "{error:#}");
+            // Not vouched for by a trusted certificate, the signed values are ignored and the unsigned ones used.
+            assert!(for_prompt(signed, false).await.unwrap().is_some());
+        }
+        let valid = json!({ "credential_endpoint": "https://example.com/signed" });
+        assert!(for_prompt(valid, true).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_prompt_does_without_metadata_that_cannot_be_fetched() {
+        let server = MockServer::start().await;
+        let metadata = get_credential_issuer_metadata_for_prompt(&identifier(&server.uri()), &[]).await;
+        assert!(metadata.unwrap().is_none());
     }
 
     fn identifier(identifier: &str) -> CredentialIssuerIdentifier {

@@ -100,11 +100,8 @@ pub async fn apply_signed_metadata(
     if let Some(signed) = verified_signed_metadata(&metadata, credential_issuer, trust_anchors).await {
         let mut merged = metadata;
         merged.extend(signed);
-        let metadata = serde_json::from_value(Value::Object(merged)).with_context(|| {
-            format!(
-                "The signed metadata of {} verifies, but gives no valid credential issuer metadata",
-                url_host(credential_issuer)
-            )
+        let metadata = serde_json::from_value(Value::Object(merged)).with_context(|| InvalidSignedMetadata {
+            host: url_host(credential_issuer).to_string(),
         })?;
         return Ok(AppliedMetadata { metadata, signed: true });
     }
@@ -114,6 +111,14 @@ pub async fn apply_signed_metadata(
         metadata,
         signed: false,
     })
+}
+
+/// Signed metadata that verifies the credential issuer, but gives no metadata the wallet can use. Unlike metadata that
+/// cannot be fetched or read, it refuses the issuer as soon as it is loaded: a certificate vouches for those values.
+#[derive(Debug, thiserror::Error)]
+#[error("The signed metadata of {host} verifies, but gives no valid credential issuer metadata")]
+pub struct InvalidSignedMetadata {
+    pub host: String,
 }
 
 /// Credential issuer metadata, see [`apply_signed_metadata`].
@@ -406,7 +411,7 @@ pub mod debug_trust_anchors {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
@@ -449,6 +454,14 @@ mod tests {
             header.x5c = Some(self.x5c.clone());
             encode(&header, &claims, &self.key).unwrap()
         }
+    }
+
+    /// `claims` as `signed_metadata` of `https://example.com`, and the trust anchor it verifies under.
+    pub(crate) fn example_com_signed_metadata(mut claims: Value) -> (String, String) {
+        let signer = signer();
+        claims["sub"] = json!("https://example.com");
+        claims["iat"] = json!(now());
+        (signer.sign(claims), signer.trust_anchor)
     }
 
     fn now() -> i64 {

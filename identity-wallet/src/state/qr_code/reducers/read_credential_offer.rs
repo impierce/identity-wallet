@@ -9,7 +9,7 @@ use crate::{
         user_prompt::CurrentUserPrompt,
         AppState,
     },
-    well_known::get_verified_credential_issuer_metadata,
+    well_known::get_credential_issuer_metadata_for_prompt,
 };
 
 use log::{debug, info, warn};
@@ -36,9 +36,9 @@ pub async fn read_credential_offer(state: AppState, action: Action) -> Result<Ap
         info!("credential issuer url: {credential_issuer_url:?}");
 
         let credential_issuer_metadata =
-            get_verified_credential_issuer_metadata(&credential_issuer_url, &state.x509_trust_anchors())
+            get_credential_issuer_metadata_for_prompt(&credential_issuer_url, &state.x509_trust_anchors())
                 .await
-                .ok();
+                .map_err(AppError::GetCredentialIssuerMetadataError)?;
 
         info!("credential issuer metadata: {credential_issuer_metadata:?}");
 

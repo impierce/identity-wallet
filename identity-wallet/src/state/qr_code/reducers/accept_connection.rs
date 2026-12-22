@@ -21,7 +21,7 @@ use crate::{
         user_prompt::{ClientMetadata, ConnectionData, CurrentUserPrompt, EcosystemProfile, Member},
         AppState,
     },
-    well_known::{get_did_document_id, get_verified_credential_issuer_metadata},
+    well_known::{get_credential_issuer_metadata_for_prompt, get_did_document_id},
 };
 use identity_kit::did::Did;
 use log::{info, warn};
@@ -530,9 +530,9 @@ async fn get_oid4vci_client_metadata(
 
     info!("Credential issuer: {}", url_host(&credential_issuer_url));
 
-    let credential_issuer_metadata = get_verified_credential_issuer_metadata(credential_issuer, trust_anchors)
+    let credential_issuer_metadata = get_credential_issuer_metadata_for_prompt(credential_issuer, trust_anchors)
         .await
-        .ok();
+        .map_err(AppError::GetCredentialIssuerMetadataError)?;
 
     let display = credential_issuer_metadata
         .as_ref()
