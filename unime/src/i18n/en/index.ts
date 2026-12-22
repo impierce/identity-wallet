@@ -336,7 +336,7 @@ const en = {
       DESCRIPTION: 'Only accept new connections that you recognize and trust',
       UNVERIFIED_IDENTITY_TITLE: 'Identity not verified',
       UNVERIFIED_IDENTITY_DESCRIPTION:
-        'UniMe can’t find this issuer’s DID document. Its credential is checked, and the connection is linked to the DID that signed it.',
+        'UniMe can’t confirm who is behind this issuer. The credential is still checked to make sure it hasn’t been changed.',
       KNOWN_CONNECTION: 'Known connection',
       FIRST_INTERACTION: 'First interaction: {duration:string}',
       LAST_INTERACTION: 'Last interaction: {duration:string}',

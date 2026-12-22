@@ -12,3 +12,23 @@ overrides:
   # @sveltejs/kit resolves cookie 0.6.0 — GHSA-pxg6-pf52-xh8x, out-of-bounds characters accepted.
   # Held at 0.7.x: cookie 1.x and later changed the API @sveltejs/kit imports.
   cookie@<0.7.0: '^0.7.0'
+  # @tailwindcss/typography pins postcss-selector-parser 6.0.10 — quadratic selector parsing.
+  postcss-selector-parser@<6.1.5: '^6.1.6'
+# Advisories fixed only in @sveltejs/kit 3.x, while the app is on 2.x (2.70.4 is the last 2.x release).
+# None applies: the app is a static SPA built with adapter-static, run in Tauri's webview, with no
+# SvelteKit server at run time. Drop the entries with the move to @sveltejs/kit 3.
+auditConfig:
+  ignoreGhsas:
+    # DoS while parsing form data of a remote function `form`. Not applicable: needs the experimental
+    # remote functions flag, which svelte.config.js does not set, and a server to parse the request.
+    - GHSA-3r8g-jcqq-3p5j
+    # Private `query.batch` functions could share a batch. Not applicable: also needs the experimental
+    # remote functions flag; the app defines no remote functions.
+    - GHSA-6cf5-gc4q-fm3x
+    # Open redirect after an enhanced form action submission. Not applicable: the app has no form actions
+    # (no `+page.server` files) and no server to answer one; its only enhanced form uses
+    # sveltekit-superforms in SPA mode, which validates in the client and posts nothing.
+    - GHSA-pfhg-q3qv-9q6r
+    # XSS through an untrusted `cache-control` header set with `setHeaders` on a prerendered page. Not
+    # applicable: the app never calls `setHeaders`.
+    - GHSA-27mw-82g8-phjj
