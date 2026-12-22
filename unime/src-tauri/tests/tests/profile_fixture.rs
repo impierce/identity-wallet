@@ -1,3 +1,4 @@
+use identity_kit::jose::JwsAlgorithm;
 use identity_wallet::oid4vc_core::{Sign as _, Subject as _};
 use identity_wallet::persistence::{STATE_FILE, STRONGHOLD};
 use identity_wallet::state::credentials::CredentialStatusType;
@@ -5,7 +6,6 @@ use identity_wallet::state::credentials::DisplayCredential;
 use identity_wallet::state::profile_settings::Locale;
 use identity_wallet::state::user_prompt::CurrentUserPrompt;
 use identity_wallet::state::{actions::Action, AppState, AppStateContainer};
-use jsonwebtoken::Algorithm;
 use serde_json::json;
 use std::path::Path;
 use tauri::Manager;
@@ -168,7 +168,7 @@ async fn test_profile_v0_18_0_unlocks() {
         .clone();
     for method in ["did:jwk", "did:key"] {
         assert_eq!(
-            &subject.identifier(method, Algorithm::EdDSA).await.unwrap(),
+            &subject.identifier(method, JwsAlgorithm::EdDSA).await.unwrap(),
             state.dids.get(method).unwrap(),
         );
     }
@@ -177,11 +177,11 @@ async fn test_profile_v0_18_0_unlocks() {
     let es256_did_jwk = "did:jwk:eyJhbGciOiJFUzI1NiIsImNydiI6IlAtMjU2Iiwia2lkIjoiVTVzdFV2OXpvaEFyRllNLUM0LVdWUTN5MmtkVkZUTTc0Z2pXeWFNYmVDcyIsImt0eSI6IkVDIiwieCI6IkpOZ3pHQzFKMmM1cU5RMDBNeTlYNmlyV3paeXo3N2J3R09hUXNhTlp1bFkiLCJ5IjoiSDdtZVhYOEVuQzI4MlIwTGJUblZHRE9uUkRSSlR2bk9lcENIZVpTb0dkdyJ9";
     let es256_did_key = "did:key:zDnaeSunvyBxEFEmzX5MguC2S9sX9Lfqs4GoFkBERERYRmANH";
     assert_eq!(
-        subject.identifier("did:jwk", Algorithm::ES256).await.unwrap(),
+        subject.identifier("did:jwk", JwsAlgorithm::ES256).await.unwrap(),
         es256_did_jwk
     );
     assert_eq!(
-        subject.identifier("did:key", Algorithm::ES256).await.unwrap(),
+        subject.identifier("did:key", JwsAlgorithm::ES256).await.unwrap(),
         es256_did_key
     );
 
@@ -190,18 +190,18 @@ async fn test_profile_v0_18_0_unlocks() {
     let expected_key_ids = [
         (
             "did:jwk",
-            Algorithm::EdDSA,
+            JwsAlgorithm::EdDSA,
             format!("{}#0", state.dids.get("did:jwk").unwrap()),
         ),
         (
             "did:key",
-            Algorithm::EdDSA,
+            JwsAlgorithm::EdDSA,
             format!("{ed25519_did_key}#{}", &ed25519_did_key["did:key:".len()..]),
         ),
-        ("did:jwk", Algorithm::ES256, format!("{es256_did_jwk}#0")),
+        ("did:jwk", JwsAlgorithm::ES256, format!("{es256_did_jwk}#0")),
         (
             "did:key",
-            Algorithm::ES256,
+            JwsAlgorithm::ES256,
             format!("{es256_did_key}#{}", &es256_did_key["did:key:".len()..]),
         ),
     ];

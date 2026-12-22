@@ -10,7 +10,6 @@ use identity_kit::{
     keys::KeyId,
     methods::{DidJwk, DidKey},
 };
-use jsonwebtoken::Algorithm;
 use log::debug;
 use oid4vc_core::{authentication::sign::ExternalSign, Sign, Verify};
 use std::sync::Arc;
@@ -80,14 +79,14 @@ impl Subject {
     }
 
     /// The algorithm the key of `did_url` signs with: the `alg` of its JWK, or else the one its key type implies.
-    pub async fn signing_algorithm(&self, did_url: &str) -> anyhow::Result<Algorithm> {
+    pub async fn signing_algorithm(&self, did_url: &str) -> anyhow::Result<JwsAlgorithm> {
         let jwk = self.resolve_public_key(did_url).await?;
         match (jwk.alg(), jwk.kty(), jwk.crv()) {
             (Some(alg), _, _) => alg
                 .parse()
                 .map_err(|_| anyhow!("Unsupported algorithm `{alg}` for `{did_url}`")),
-            (None, "OKP", Some("Ed25519")) => Ok(Algorithm::EdDSA),
-            (None, "EC", Some("P-256")) => Ok(Algorithm::ES256),
+            (None, "OKP", Some("Ed25519")) => Ok(JwsAlgorithm::EdDSA),
+            (None, "EC", Some("P-256")) => Ok(JwsAlgorithm::ES256),
             (None, kty, crv) => Err(anyhow!("Unsupported key type `{kty}` ({crv:?}) for `{did_url}`")),
         }
     }
@@ -95,9 +94,9 @@ impl Subject {
     /// The algorithm of the wallet's own key whose public part is `jwk`, for a credential that names the holder's
     /// key by value (`cnf.jwk`, RFC 7800). The keys are compared by their RFC 7638 thumbprint, so members such as
     /// `alg` or `kid` do not matter. An error when `jwk` is none of the wallet's keys.
-    pub async fn signing_algorithm_of_key(&self, jwk: &Jwk) -> anyhow::Result<Algorithm> {
+    pub async fn signing_algorithm_of_key(&self, jwk: &Jwk) -> anyhow::Result<JwsAlgorithm> {
         let wanted = jwk.thumbprint_sha256()?;
-        for algorithm in [Algorithm::ES256, Algorithm::EdDSA] {
+        for algorithm in [JwsAlgorithm::ES256, JwsAlgorithm::EdDSA] {
             // A `did:jwk` is the key itself, so resolving it needs no network.
             let Some(did_url) = Sign::key_id(self, "did:jwk", algorithm).await else {
                 continue;
@@ -112,22 +111,19 @@ impl Subject {
 
 #[async_trait]
 impl Sign for Subject {
-    async fn key_id(&self, subject_syntax_type: &str, algorithm: Algorithm) -> Option<String> {
+    async fn key_id(&self, subject_syntax_type: &str, algorithm: JwsAlgorithm) -> Option<String> {
         let signer = self
             .identity
-            .signer(
-                &identity_kind(subject_syntax_type).ok()?,
-                jws_algorithm(algorithm).ok()?,
-            )
+            .signer(&identity_kind(subject_syntax_type).ok()?, algorithm)
             .await
             .ok()?;
         signer.kid().map(str::to_owned)
     }
 
-    async fn sign(&self, message: &str, subject_syntax_type: &str, algorithm: Algorithm) -> anyhow::Result<Vec<u8>> {
+    async fn sign(&self, message: &str, subject_syntax_type: &str, algorithm: JwsAlgorithm) -> anyhow::Result<Vec<u8>> {
         let signer = self
             .identity
-            .signer(&identity_kind(subject_syntax_type)?, jws_algorithm(algorithm)?)
+            .signer(&identity_kind(subject_syntax_type)?, algorithm)
             .await?;
         Ok(signer.sign(message.as_bytes()).await?)
     }
@@ -139,10 +135,10 @@ impl Sign for Subject {
 
 #[async_trait]
 impl oid4vc_core::Subject for Subject {
-    async fn identifier(&self, subject_syntax_type: &str, algorithm: Algorithm) -> anyhow::Result<String> {
+    async fn identifier(&self, subject_syntax_type: &str, algorithm: JwsAlgorithm) -> anyhow::Result<String> {
         Ok(self
             .identity
-            .identifier(&identity_kind(subject_syntax_type)?, jws_algorithm(algorithm)?)
+            .identifier(&identity_kind(subject_syntax_type)?, algorithm)
             .await?
             .to_string())
     }
@@ -150,9 +146,8 @@ impl oid4vc_core::Subject for Subject {
 
 #[async_trait]
 impl Verify for Subject {
-    /// The public key of `did_url` in the form `jsonwebtoken` verifies with: an Ed25519 key as its 32 bytes, a P-256
-    /// key as its uncompressed SEC1 point.
-    async fn public_key(&self, did_url: &str) -> anyhow::Result<Vec<u8>> {
+    /// The public key of `did_url`: an Ed25519 or a P-256 key, the ones UniMe verifies with.
+    async fn public_key(&self, did_url: &str) -> anyhow::Result<Jwk> {
         // Only a method listed under `verificationMethod`, as with IOTA's `MethodScope::VerificationMethod` before.
         let jwk = self
             .resolver()
@@ -161,8 +156,7 @@ impl Verify for Subject {
             .await
             .map_err(|err| anyhow!("Failed to resolve the public key of `{did_url}`: {err:#}"))?;
         match (jwk.kty(), jwk.crv()) {
-            ("OKP", Some("Ed25519")) => Ok(jwk.ed25519_public_bytes()?.to_vec()),
-            ("EC", Some("P-256")) => Ok(jwk.p256_public_bytes()?.to_vec()),
+            ("OKP", Some("Ed25519")) | ("EC", Some("P-256")) => Ok(jwk),
             (kty, crv) => Err(anyhow!("Unsupported key type `{kty}` ({crv:?}) for `{did_url}`")),
         }
     }
@@ -178,15 +172,6 @@ fn identity_kind(subject_syntax_type: &str) -> anyhow::Result<IdentityKind> {
     Ok(IdentityKind::Did(DidMethod::parse(subject_syntax_type).map_err(
         |err| anyhow!("Unsupported subject syntax type `{subject_syntax_type}`: {err}"),
     )?))
-}
-
-/// The identity-kit algorithm for one of the wallet's [`SUPPORTED_SIGNING_ALGORITHMS`](crate::state::SUPPORTED_SIGNING_ALGORITHMS).
-fn jws_algorithm(algorithm: Algorithm) -> anyhow::Result<JwsAlgorithm> {
-    match algorithm {
-        Algorithm::EdDSA => Ok(JwsAlgorithm::EdDSA),
-        Algorithm::ES256 => Ok(JwsAlgorithm::ES256),
-        unsupported => Err(anyhow!("Unsupported signing algorithm: {unsupported:?}")),
-    }
 }
 
 #[cfg(test)]
@@ -215,7 +200,7 @@ mod tests {
             .await
             .unwrap();
 
-        for algorithm in [Algorithm::ES256, Algorithm::EdDSA] {
+        for algorithm in [JwsAlgorithm::ES256, JwsAlgorithm::EdDSA] {
             let did_url = Sign::key_id(&subject, "did:jwk", algorithm).await.unwrap();
             let cnf_jwk = bare_public_key(&subject, &did_url).await;
             assert_eq!(subject.signing_algorithm_of_key(&cnf_jwk).await.unwrap(), algorithm);

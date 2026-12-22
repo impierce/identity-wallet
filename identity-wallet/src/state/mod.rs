@@ -28,7 +28,7 @@ use derivative::Derivative;
 use downcast_rs::{impl_downcast, DowncastSync};
 use dyn_clone::DynClone;
 use futures::Future;
-use jsonwebtoken::Algorithm;
+use identity_kit::jose::JwsAlgorithm;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::{collections::VecDeque, pin::Pin};
@@ -88,7 +88,7 @@ impl AppStateContainer {
     }
 }
 
-pub const SUPPORTED_SIGNING_ALGORITHMS: &[Algorithm] = &[Algorithm::EdDSA, Algorithm::ES256];
+pub const SUPPORTED_SIGNING_ALGORITHMS: &[JwsAlgorithm] = &[JwsAlgorithm::EdDSA, JwsAlgorithm::ES256];
 pub const SUPPORTED_DID_METHODS: &[&str] = &["did:jwk", "did:key"];
 pub const APP_STATE_VERSION: u32 = 1;
 

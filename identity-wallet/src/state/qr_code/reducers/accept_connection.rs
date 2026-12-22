@@ -1044,6 +1044,7 @@ mod tests {
     use crate::stronghold::StrongholdManager;
     use crate::subject::subject;
 
+    use identity_kit::jose::JwsAlgorithm;
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
     use oid4vc_core::Subject as _;
     use oid4vc_manager::methods::key_method::KeySubject;
@@ -1149,14 +1150,14 @@ mod tests {
     /// A verifier with a `did:key` of its own, and that DID.
     async fn verifier() -> (Arc<KeySubject>, String) {
         let verifier = Arc::new(KeySubject::new().await.unwrap());
-        let did = verifier.identifier("did:key", Algorithm::EdDSA).await.unwrap();
+        let did = verifier.identifier("did:key", JwsAlgorithm::EdDSA).await.unwrap();
         (verifier, did)
     }
 
     /// `request` as a verifier under a DID sends it: in a Request Object signed with the key of its `client_id`.
     async fn signed(verifier: Arc<KeySubject>, client_id: &str, request: String) -> String {
         let request: AuthorizationRequest<Object> = request.parse().unwrap();
-        let request_object = RelyingPartyManager::new(verifier, "did:key", vec![Algorithm::EdDSA])
+        let request_object = RelyingPartyManager::new(verifier, "did:key", vec![JwsAlgorithm::EdDSA])
             .unwrap()
             .encode(&request)
             .await

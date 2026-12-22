@@ -139,7 +139,8 @@ impl From<InteractionOutcome> for ResponseAnswer {
     }
 }
 
-/// Sends an authorization response with the `direct_post` response mode and reports how the verifier answered.
+/// Sends an authorization response with the `direct_post` or `direct_post.jwt` response mode and reports how the
+/// verifier answered.
 ///
 /// Unlike `ProviderManager::send_response`, this reads the response body, so a verifier's error code and its
 /// `redirect_uri` reach the caller.
@@ -248,6 +249,8 @@ async fn bounded_text(mut response: reqwest::Response) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oid4vp::encryption::EncryptedResponse;
+    use oid4vp::oid4vp::{AuthorizationResponseParameters, OID4VP};
     use wiremock::matchers::{body_string, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -268,6 +271,32 @@ mod tests {
     fn redirect_uri_in(redirect_uri: &str, local: bool) -> Option<Url> {
         let body = serde_json::json!({ "redirect_uri": redirect_uri }).to_string();
         redirect_uri_of(&body, &response_uri(), local)
+    }
+
+    /// OpenID4VP 1.0, Section 8.3.1: an encrypted response is the form parameter `response`, and nothing beside it.
+    #[tokio::test]
+    async fn an_encrypted_response_is_posted_as_response() {
+        let verifier = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/response"))
+            .and(header("content-type", "application/x-www-form-urlencoded"))
+            .and(body_string("response=eyJhbGciOiJFQ0RILUVTIn0..iv.ciphertext.tag"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&verifier)
+            .await;
+
+        let response = AuthorizationResponse::<OID4VP> {
+            redirect_uri: format!("{}/response", verifier.uri()),
+            state: None,
+            extension: AuthorizationResponseParameters::Encrypted(EncryptedResponse {
+                response: "eyJhbGciOiJFQ0RILUVTIn0..iv.ciphertext.tag".to_string(),
+            }),
+        };
+        assert_eq!(
+            send_authorization_response(&response).await.outcome,
+            InteractionOutcome::Approved
+        );
     }
 
     #[test]

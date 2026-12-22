@@ -1,11 +1,11 @@
 use crate::error::AppError;
 use crate::persistence::{download_asset, hash};
 use crate::state::core_utils::IdentityManager;
+use crate::state::SUPPORTED_SIGNING_ALGORITHMS;
 use jsonschema::ValidationError;
-use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use log::{debug, info, warn};
 use oid4vc_core::utils::did::extract_normalized_did_kid_from_jwt;
-use oid4vc_core::Verify;
+use oid4vc_core::{jwt, Verify};
 use serde_json::Value;
 use std::fs::File;
 
@@ -43,7 +43,11 @@ pub async fn download_logo(logo_uri_str: &str) -> Option<String> {
 // the JWT encoding rules defined here: https://www.w3.org/TR/vc-data-model-1.1/#jwt-encoding
 /// Validate a jwt_vc_json, checks the JWT and the Issuer DID.
 pub async fn validate_jwt_vc_json(credential_jwt: &str, identity_manager: &IdentityManager) -> Result<Value, AppError> {
-    let jwt_header = decode_header(credential_jwt).map_err(|_| AppError::GetCredentialStatusError)?;
+    let jwt_header = jwt::decode_header(credential_jwt).map_err(|_| AppError::GetCredentialStatusError)?;
+    if let Err(e) = jwt_header.algorithm_among(SUPPORTED_SIGNING_ALGORITHMS) {
+        warn!("{e}");
+        return Err(AppError::GetCredentialStatusError);
+    }
     let key_id = extract_normalized_did_kid_from_jwt(credential_jwt).map_err(|_| AppError::GetCredentialStatusError)?;
 
     let public_key = identity_manager
@@ -52,28 +56,31 @@ pub async fn validate_jwt_vc_json(credential_jwt: &str, identity_manager: &Ident
         .await
         .map_err(|_| AppError::GetCredentialStatusError)?;
 
-    let decoding_key = match jwt_header.alg {
-        Algorithm::EdDSA => DecodingKey::from_ed_der(&public_key),
-        Algorithm::ES256 => DecodingKey::from_ec_der(&public_key),
-        _ => {
-            warn!("Unsupported algorithm: {:?}", jwt_header.alg);
-            return Err(AppError::GetCredentialStatusError);
-        }
-    };
+    let claims: Value = jwt::decode(
+        credential_jwt,
+        &public_key,
+        SUPPORTED_SIGNING_ALGORITHMS,
+        identity_manager.subject.jws_verifier(),
+    )
+    .map_err(|_| AppError::InvalidCredentialFormatError)?;
+    ensure_not_expired(&claims, chrono::Utc::now().timestamp())?;
 
-    // Set up validation rules for the JWT.
-    let mut validation = Validation::new(jwt_header.alg);
-    validation.validate_aud = false;
-    validation.required_spec_claims.clear();
+    claims.get("vc").ok_or(AppError::InvalidCredentialFormatError).cloned()
+}
 
-    let token_data = decode::<Value>(credential_jwt, &decoding_key, &validation)
-        .map_err(|_| AppError::InvalidCredentialFormatError)?;
+/// How long after its `exp` a JWT is still accepted, for clocks that differ.
+const EXPIRY_LEEWAY_SECONDS: i64 = 60;
 
-    token_data
-        .claims
-        .get("vc")
-        .ok_or(AppError::InvalidCredentialFormatError)
-        .cloned()
+/// `jwt::decode` verifies the signature only. Refuses `claims` whose `exp` has passed or is not a number; a JWT without
+/// `exp` does not expire.
+fn ensure_not_expired(claims: &Value, now: i64) -> Result<(), AppError> {
+    match claims.get("exp") {
+        None => Ok(()),
+        Some(exp) => match exp.as_f64() {
+            Some(exp) if exp >= (now - EXPIRY_LEEWAY_SECONDS) as f64 => Ok(()),
+            _ => Err(AppError::InvalidCredentialFormatError),
+        },
+    }
 }
 
 /// Validate supported credential types against their corresponding JSON Schema.
@@ -241,6 +248,17 @@ mod tests {
     use super::*;
     use lazy_static::lazy_static;
     use serde_json::json;
+
+    #[test]
+    fn an_expired_jwt_is_refused_after_the_leeway() {
+        let now = 1_700_000_000;
+        for accepted in [json!({}), json!({ "exp": now + 1 }), json!({ "exp": now - 60 })] {
+            assert!(ensure_not_expired(&accepted, now).is_ok(), "{accepted}");
+        }
+        for refused in [json!({ "exp": now - 61 }), json!({ "exp": "tomorrow" })] {
+            assert!(ensure_not_expired(&refused, now).is_err(), "{refused}");
+        }
+    }
 
     lazy_static! {
         static ref EXAMPLE_BASIC_OB3: Value = json!({

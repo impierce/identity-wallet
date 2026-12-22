@@ -7,7 +7,7 @@ tauri = { version = "2.12.7", features = ["protocol-asset", "rustls-tls"] }
 tauri-build = "2.7.6"
 
 identity-kit = { version = "0.7.0", default-features = false }
-# openid4vc leaves the crypto backend to the application; `aws-lc-rs` is already in the tree through `rustls`.
+# openid-federation leaves the crypto backend to the application; `aws-lc-rs` is already in the tree through `rustls`.
 jsonwebtoken = { version = "12.0", features = ["aws_lc_rs"] }
 log = "^0.4"
 oid4vc-core = "0.10.0"
@@ -35,3 +35,11 @@ license = "Apache-2.0"
 repository = "https://github.com/impierce/identity-wallet"
 edition = "2021"
 rust-version = "1.95.0"
+
+# TODO: replace with the released versions once https://github.com/impierce/openid4vc/pull/271 is released.
+[patch.crates-io]
+oid4vc-core = { git = "https://github.com/impierce/openid4vc", rev = "e665f1d4876ac21ba90015e500634e044937d08a" }
+oid4vc-manager = { git = "https://github.com/impierce/openid4vc", rev = "e665f1d4876ac21ba90015e500634e044937d08a" }
+oid4vci = { git = "https://github.com/impierce/openid4vc", rev = "e665f1d4876ac21ba90015e500634e044937d08a" }
+oid4vp = { git = "https://github.com/impierce/openid4vc", rev = "e665f1d4876ac21ba90015e500634e044937d08a" }
+siopv2 = { git = "https://github.com/impierce/openid4vc", rev = "e665f1d4876ac21ba90015e500634e044937d08a" }

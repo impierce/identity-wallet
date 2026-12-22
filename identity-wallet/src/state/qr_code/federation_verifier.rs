@@ -11,9 +11,9 @@ use crate::{
     error::AppError,
     http_client::{plain_http_allowed, EntityResolutionHttpClient},
 };
-use jsonwebtoken::jwk::{Jwk, JwkSet};
 use log::{info, warn};
 use oid4vc_core::authorization_request::{AuthorizationRequest, ByReference, ByValue, Object};
+use oid4vc_core::jwt::JwkSet;
 use openid_federation::{
     extract_claims_unverified, EntityConfiguration, EntityId, FederationClient, SubordinateStatement, TrustChain,
 };
@@ -200,12 +200,7 @@ fn verifier_metadata(configuration: &EntityConfiguration) -> Option<Map<String, 
 /// The keys of `metadata`'s `jwks`. A key UniMe cannot read (a key type it does not know) is left out, as it could
 /// not have verified a signature with it anyway.
 fn signing_keys(metadata: &Map<String, Value>) -> Option<JwkSet> {
-    let keys = metadata.get("jwks")?.get("keys")?.as_array()?;
-    let keys = keys
-        .iter()
-        .filter_map(|key| serde_json::from_value::<Jwk>(key.clone()).ok())
-        .collect();
-    Some(JwkSet { keys })
+    serde_json::from_value(metadata.get("jwks")?.clone()).ok()
 }
 
 /// The Verifier's Entity Configuration, as verified in its Trust Chains, which all start with the same one.
