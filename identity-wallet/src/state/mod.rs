@@ -9,7 +9,7 @@ pub mod interaction_result;
 pub mod profile_settings;
 pub mod qr_code;
 pub mod search;
-pub mod trust_list;
+pub mod trust_anchors;
 pub mod user_journey;
 pub mod user_prompt;
 pub mod verified_data;
@@ -32,7 +32,7 @@ use identity_kit::jose::JwsAlgorithm;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::{collections::VecDeque, pin::Pin};
-use trust_list::TrustLists;
+use trust_anchors::TrustAnchors;
 use ts_rs::TS;
 use verified_data::VerifiedData;
 
@@ -90,7 +90,7 @@ impl AppStateContainer {
 
 pub const SUPPORTED_SIGNING_ALGORITHMS: &[JwsAlgorithm] = &[JwsAlgorithm::EdDSA, JwsAlgorithm::ES256];
 pub const SUPPORTED_DID_METHODS: &[&str] = &["did:jwk", "did:key"];
-pub const APP_STATE_VERSION: u32 = 2;
+pub const APP_STATE_VERSION: u32 = 3;
 
 /// The inner state of the application managed by Tauri. When the state is serialized in order to be sent to the
 /// frontend, the `core_utils` field (including managers and active flow context) is skipped.
@@ -107,9 +107,8 @@ pub struct AppState {
     pub dids: HashMap<String, String>,
     pub connections: Connections,
     pub credentials: Vec<DisplayCredential>,
-    pub trust_lists: TrustLists,
-    /// The CA certificates, in PEM, that X.509 identities are verified against (ADR 0004). None by default.
-    pub trust_anchors: Vec<String>,
+    /// The trust anchors X.509 identities are verified against (ADR 0004): the curated ones and those the user added.
+    pub trust_anchors: TrustAnchors,
     pub search_results: SearchResults,
     /// This field contains utils needed for the backend to perform its tasks.
     #[serde(skip)]
@@ -136,12 +135,12 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// The CA certificates, in PEM, that X.509 identities are verified against: [`Self::trust_anchors`], and in a debug
-    /// build also those of the file `UNIME_TRUST_ANCHORS` names ([`crate::x509::debug_trust_anchors`]), which are never
+    /// The CA certificates, in PEM, that X.509 identities are verified against: the enabled [`Self::trust_anchors`], and in a
+    /// debug build also those of the file `UNIME_TRUST_ANCHORS` names ([`crate::x509::debug_trust_anchors`]), which are never
     /// stored.
     pub fn x509_trust_anchors(&self) -> Vec<String> {
         #[allow(unused_mut)]
-        let mut trust_anchors = self.trust_anchors.clone();
+        let mut trust_anchors = self.trust_anchors.enabled();
         #[cfg(debug_assertions)]
         trust_anchors.extend(crate::x509::debug_trust_anchors::get().iter().cloned());
         trust_anchors

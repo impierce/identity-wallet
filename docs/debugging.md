@@ -47,9 +47,10 @@ UNIME_EXTRA_CA_CERTS=/absolute/path/to/test-ca.pem pnpm tauri dev
 ## Trusting a test PKI for X.509 identities
 
 Issuers identified by an `x5c` certificate chain, through their `signed_metadata` or the certificate of their
-credentials, are verified against `AppState::trust_anchors` ([ADR 0004](adr/0004-identities-verified-with-did-or-x509.md)),
-which a profile reset empties. A debug build adds the CA certificates of the PEM file `UNIME_TRUST_ANCHORS` names to
-them, for a test PKI of a local issuer:
+credentials, are verified against the enabled `AppState::trust_anchors`
+([ADR 0004](adr/0004-identities-verified-with-did-or-x509.md)). In developer mode, Settings → App → Trust anchors
+enables the curated ones and adds a CA certificate from a URL; a profile reset undoes both. A debug build also adds the
+CA certificates of the PEM file `UNIME_TRUST_ANCHORS` names, for a test PKI of a local issuer:
 
 ```sh
 UNIME_TRUST_ANCHORS=/absolute/path/to/test-root.pem pnpm tauri dev

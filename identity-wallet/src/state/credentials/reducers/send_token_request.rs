@@ -904,6 +904,7 @@ mod issuance_tests {
     use crate::persistence::STRONGHOLD;
     use crate::state::core_utils::{IdentityManager, Managers, PendingConnectionData};
     use crate::state::did::validate_domain_linkage::ValidationStatus;
+    use crate::state::trust_anchors::{tests::trusting, TrustAnchors};
     use crate::state::user_prompt::ClientMetadata;
     use crate::state::{SUPPORTED_DID_METHODS, SUPPORTED_SIGNING_ALGORITHMS};
     use crate::stronghold::StrongholdManager;
@@ -1300,7 +1301,7 @@ mod issuance_tests {
         let issuer = TestIssuer::new().await;
         let (_, trust_anchor) = x5c_sd_jwt();
         let credential = issuer.sd_jwt_with_x5c(&issuer.did, &issuer.kid).await;
-        for trust_anchors in [vec![], vec![trust_anchor]] {
+        for trust_anchors in [TrustAnchors::default(), trusting(&trust_anchor)] {
             let server = mount_issuer(&credential).await;
             let managers = test_managers().await;
             let state = AppState {
@@ -1331,7 +1332,7 @@ mod issuance_tests {
         let managers = test_managers().await;
 
         let state = AppState {
-            trust_anchors: vec![trust_anchor],
+            trust_anchors: trusting(&trust_anchor),
             ..AppState::default()
         };
         let state = accepted_offer(state, managers.clone(), &server, None);
@@ -1354,7 +1355,7 @@ mod issuance_tests {
         let issuer = TestIssuer::new().await;
 
         let state = AppState {
-            trust_anchors: vec![trust_anchor],
+            trust_anchors: trusting(&trust_anchor),
             ..AppState::default()
         };
         let state = accepted_offer(state, managers.clone(), &server, Some(&issuer.did));
