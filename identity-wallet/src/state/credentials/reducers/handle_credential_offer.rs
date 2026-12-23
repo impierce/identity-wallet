@@ -1,15 +1,18 @@
 use crate::logging::url_without_query;
 use crate::state::core_utils::helpers::download_logo;
 use crate::state::core_utils::{ActiveFlow, Oid4vciStage};
+use crate::state::credentials::authorization_server::select_authorization_server;
 use crate::state::credentials::credential_query_matching::{
     ensure_shareable, match_credential_queries, summarize_requested_credentials, with_last_shared,
 };
-use crate::state::credentials::reducers::send_interactive_authorization_request_follow_up::refuse_presentation_to_unverified_issuer;
+use crate::state::credentials::reducers::send_interactive_authorization_request_follow_up::{
+    refuse_presentation_to_unverified_issuer, refuse_presentation_without_signed_metadata,
+};
 use crate::state::credentials::reducers::send_token_request::send_token_request;
 use crate::state::qr_code::reducers::accept_connection::get_oid4vp_client_metadata;
 use crate::state::user_prompt::{ClientMetadata, CurrentUserPrompt};
 use crate::state::{UNIME_CLIENT_ID, UNIME_REDIRECT_URI};
-use crate::well_known::{get_authorization_server_metadata, get_credential_issuer_metadata};
+use crate::well_known::{get_authorization_server_metadata, load_verified_credential_issuer_metadata};
 use crate::{
     error::AppError::{self, *},
     state::{
@@ -86,9 +89,11 @@ pub async fn handle_credential_offer(state: AppState, action: Action) -> Result<
         debug!("Credential issuer URL: {credential_issuer}");
 
         // Get the credential issuer metadata.
-        let credential_issuer_metadata = get_credential_issuer_metadata(credential_issuer)
+        let applied = load_verified_credential_issuer_metadata(credential_issuer, &state.x509_trust_anchors())
             .await
             .map_err(GetCredentialIssuerMetadataError)?;
+        let metadata_signed = applied.signed;
+        let credential_issuer_metadata = applied.metadata;
         let credential_issuer_url = credential_issuer.url();
 
         debug!("Credential issuer metadata: {credential_issuer_metadata:?}");
@@ -180,25 +185,13 @@ pub async fn handle_credential_offer(state: AppState, action: Action) -> Result<
                 // continue when UniMe receives the authorization code via during redirection back to the app from the
                 // browser. The frontend will then dispatch the `CodeReceived` action which will continue the flow.
                 } else if let Some(authorization_code) = authorization_code {
-                    let specified_authorization_server = authorization_code.authorization_server.as_ref();
-                    // Check that the specified authorization servers exist in the Credential Issuer Metadata's `authorization_servers` parameter.
-                    if let Some(specified_authorization_server) = specified_authorization_server {
-                        if !credential_issuer_metadata.authorization_servers.is_empty()
-                            && !credential_issuer_metadata
-                                .authorization_servers
-                                .contains(specified_authorization_server)
-                        {
-                            return Err(AppError::UntrustedError(format!(
-                                "The specified authorization server `{specified_authorization_server}` is not an accepted authorization server."
-                            )));
-                        }
-                    }
-
-                    let authorization_server_url = specified_authorization_server
-                        .or_else(|| credential_issuer_metadata.authorization_servers.first())
-                        .cloned()
-                        // Fall back to credential issuer url if no authorization server is specified.
-                        .unwrap_or(credential_issuer_url);
+                    // The authorization server named by the offer must be one of the issuer metadata's, or the
+                    // credential issuer itself when the metadata names none.
+                    let authorization_server_url = select_authorization_server(
+                        authorization_code.authorization_server.as_ref(),
+                        &credential_issuer_metadata,
+                        &credential_issuer_url,
+                    )?;
 
                     // Generate a random 128-byte code verifier (must be between 43 and 128 bytes)
                     let code_verifier = pkce::code_verifier(128);
@@ -222,6 +215,11 @@ pub async fn handle_credential_offer(state: AppState, action: Action) -> Result<
                         &authorization_server_metadata.interactive_authorization_endpoint
                     {
                         refuse_presentation_to_unverified_issuer(state.core_utils.pending_connection_data.as_ref())?;
+                        // The authorization server was taken from this metadata.
+                        refuse_presentation_without_signed_metadata(
+                            state.core_utils.pending_connection_data.as_ref(),
+                            metadata_signed,
+                        )?;
 
                         let iae_response = wallet
                             .send_interactive_authorization_request(
@@ -273,12 +271,11 @@ pub async fn handle_credential_offer(state: AppState, action: Action) -> Result<
 
                         let dcql_query = &oid4vp_authorization_request.body.extension.dcql_query;
 
-                        // An unverified issuer has no DID yet, and so no connection (ADR 0005).
-                        let connection = state
-                            .core_utils
-                            .pending_connection_data
-                            .as_ref()
-                            .and_then(|pending| state.connections.find_of(&pending.client_metadata));
+                        let connection = state.core_utils.pending_connection_data.as_ref().and_then(|pending| {
+                            // An unverified issuer is refused a presentation, so its connection is not looked up (ADR 0005).
+                            pending.client_metadata.verified_identity()?;
+                            state.connections.find(&pending.client_metadata)
+                        });
                         let requested_credentials = with_last_shared(
                             match_credential_queries(dcql_query, &verifiable_credentials),
                             connection,

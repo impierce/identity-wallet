@@ -4,7 +4,10 @@
       "id": "f16fc84e9e5a8bcb3b1c0975a97b9c3f7a8f78826d21cb324fd4ad4db6a5b14d",
       "name": "example123",
       "url": "https://example.com",
-      "did": "did:key:z6Mkt2vQQkbotNSfJT2Arfb4bcPoZMNvdLVREhzdELSczQ6V",
+      "key": { "did": "did:key:z6Mkt2vQQkbotNSfJT2Arfb4bcPoZMNvdLVREhzdELSczQ6V" },
+      "proofs": [
+        { "identity": "did:key:z6Mkt2vQQkbotNSfJT2Arfb4bcPoZMNvdLVREhzdELSczQ6V", "method": "signed_request" }
+      ],
       "verified": false,
       "first_interacted": "2024-03-15T01:16:28.712260354+00:00",
       "last_interacted": "2024-03-15T01:16:28.712260354+00:00"

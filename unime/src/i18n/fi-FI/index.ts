@@ -438,8 +438,7 @@ const fi_FI = {
     },
     DETAILS: {
       TITLE: 'Yhteyden tiedot',
-      DID: 'DID',
-      ENTITY_ID: 'Entiteettitunniste',
+      IDENTITY: 'Identiteetti',
       VIEW_ON_EXPLORER: 'Näytä lohkoketjuselaimessa',
     },
   },

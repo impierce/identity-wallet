@@ -1,3 +1,5 @@
+use crate::identity::{Identity, Proof, ProofMethod};
+use crate::state::credentials::authorization_server::select_authorization_server;
 use crate::{
     error::AppError::{self, *},
     persistence::{hash, persist_asset},
@@ -18,9 +20,9 @@ use crate::{
         AppState, UNIME_CLIENT_ID, UNIME_REDIRECT_URI,
     },
     subject::Subject,
-    well_known::{get_authorization_server_metadata, get_credential_issuer_metadata},
+    well_known::{get_authorization_server_metadata, get_verified_credential_issuer_metadata},
 };
-use identity_kit::{did::Did, status_list::Status};
+use identity_kit::status_list::Status;
 use log::{debug, info, warn};
 use oid4vc_core::utils::jwt::get_unverified_jwt_claims;
 use oid4vci::{
@@ -152,13 +154,14 @@ async fn redeem_code_for_credentials(state: AppState, action: Action) -> Result<
         debug!("Credential issuer URL: {credential_issuer}");
 
         // Get the credential issuer metadata.
-        let credential_issuer_metadata = get_credential_issuer_metadata(credential_issuer)
-            .await
-            .map_err(GetCredentialIssuerMetadataError)?;
+        let credential_issuer_metadata =
+            get_verified_credential_issuer_metadata(credential_issuer, &state.x509_trust_anchors())
+                .await
+                .map_err(GetCredentialIssuerMetadataError)?;
         let credential_issuer_url = credential_issuer.url();
 
-        // Check that the specified authorization servers are listed in the Credential Issuer Metadata's `authorization_servers` parameter.
-        let specified_authorization_server = &credential_offer.grants.as_ref().and_then(|grants| {
+        // The authorization server the offer names for its grant, if any.
+        let specified_authorization_server = credential_offer.grants.as_ref().and_then(|grants| {
             if is_pre_authorized {
                 grants
                     .pre_authorized_code
@@ -172,28 +175,14 @@ async fn redeem_code_for_credentials(state: AppState, action: Action) -> Result<
             }
         });
 
-        if let Some(specified_authorization_server) = specified_authorization_server {
-            if !credential_issuer_metadata.authorization_servers.is_empty()
-                && !credential_issuer_metadata
-                    .authorization_servers
-                    .contains(specified_authorization_server)
-            {
-                return Err(AppError::UntrustedError(format!(
-                        "The specified authorization server {specified_authorization_server} is not listed in the credential issuer metadata."
-                    )));
-            }
-        }
-
-        // Extract the authorization server selection from the authorization_server parameter in the grant types.
-        let authorization_server_url = specified_authorization_server
-            .or_else(|| {
-                // If no authorization server is specified, fall back to the authorization_servers in the credential issuer metadata.
-                // TODO: Users should be able to select their preferred authorization server.
-                credential_issuer_metadata.authorization_servers.first()
-            })
-            .cloned()
-            // Fall back to credential issuer url if no authorization server is specified.
-            .unwrap_or(credential_issuer_url.clone());
+        // The authorization server named by the offer must be one of the issuer metadata's, or the credential issuer
+        // itself when the metadata names none.
+        // TODO: Users should be able to select their preferred authorization server.
+        let authorization_server_url = select_authorization_server(
+            specified_authorization_server,
+            &credential_issuer_metadata,
+            &credential_issuer_url,
+        )?;
 
         // Get the authorization server metadata.
         let authorization_server_metadata = get_authorization_server_metadata(&authorization_server_url)
@@ -291,6 +280,11 @@ async fn redeem_code_for_credentials(state: AppState, action: Action) -> Result<
         let mut pending_connection_data = state.core_utils.pending_connection_data.clone().ok_or_else(|| {
             AppError::FlowExpiredError("Expected pending connection data for OID4VCI token request".to_string())
         })?;
+        let issuer_identity = pending_connection_data.client_metadata.verified_identity().cloned();
+        let trust_anchors = state.x509_trust_anchors();
+        // The X.509 identities the credentials of an issuer verified neither by a DID document nor by signed metadata
+        // prove, one per credential signed under a certificate (ADR 0004).
+        let mut certified_identities: Vec<Identity> = vec![];
 
         // Every credential is fetched and its issuer signature verified before anything is stored, so that a credential
         // that fails leaves neither a credential nor a connection behind (ADR 0005).
@@ -361,12 +355,83 @@ async fn redeem_code_for_credentials(state: AppState, action: Action) -> Result<
                 }
             };
 
-            let signing_did = verify_issuer_signature(
-                &credential_configuration.credential_format.format(),
-                &credential,
-                identity_manager,
-            )
-            .await?;
+            // An issuer verified with a certificate signs every credential under a chain that certifies the same identity,
+            // whatever its format (ADR 0004). Any other issuer names its signing key with a DID URL (ADR 0005).
+            let signing_did = match &issuer_identity {
+                Some(identity @ Identity::X509 { .. }) => {
+                    let credential_jws = credential.as_str().ok_or(AppError::UntrustedError(
+                        "The credential of an issuer verified with a certificate is not signed under it".to_string(),
+                    ))?;
+                    crate::x509::validate_credential(
+                        credential_jws,
+                        &credential_configuration.credential_format.format(),
+                        identity,
+                        &trust_anchors,
+                    )
+                    .await
+                    .map_err(|err| {
+                        warn!("The credential is not signed under the issuer's certificate: {err:#}");
+                        AppError::UntrustedError(format!(
+                            "The credential's signature does not verify its issuer: {err}"
+                        ))
+                    })?;
+                    None
+                }
+                // Only a verifier is verified with its Entity Configuration (ADR 0007).
+                Some(Identity::EntityId(_)) => {
+                    return Err(AppError::UntrustedError(
+                        "An issuer cannot be verified with its Entity Configuration".to_string(),
+                    ))
+                }
+                // Without trust anchors a certificate verifies nobody: the issuer stays unverified, and a credential
+                // that also names a DID key is verified with it, as before (ADR 0004, ADR 0005).
+                None if !trust_anchors.is_empty()
+                    && credential
+                        .as_str()
+                        .is_some_and(crate::x509::is_signed_under_certificate) =>
+                {
+                    let credential_jws = credential.as_str().unwrap_or_default();
+                    match crate::x509::credential_signer_identity(
+                        credential_jws,
+                        &credential_configuration.credential_format.format(),
+                        &credential_issuer_url,
+                        &trust_anchors,
+                    )
+                    .await
+                    {
+                        Ok(identity) => {
+                            certified_identities.push(identity);
+                            None
+                        }
+                        // A credential that also names a DID key still binds the unverified issuer to that DID.
+                        Err(err) if crate::x509::names_did_key(credential_jws) => {
+                            warn!("The credential's certificate does not verify its issuer, using its DID: {err:#}");
+                            Some(
+                                verify_issuer_signature(
+                                    &credential_configuration.credential_format.format(),
+                                    &credential,
+                                    identity_manager,
+                                )
+                                .await?,
+                            )
+                        }
+                        Err(err) => {
+                            warn!("The credential's certificate does not verify its issuer: {err:#}");
+                            return Err(AppError::UntrustedError(format!(
+                                "The credential's certificate does not verify its issuer: {err}"
+                            )));
+                        }
+                    }
+                }
+                Some(Identity::Did(_)) | None => Some(
+                    verify_issuer_signature(
+                        &credential_configuration.credential_format.format(),
+                        &credential,
+                        identity_manager,
+                    )
+                    .await?,
+                ),
+            };
             debug!("Verified the issuer signature of credential configuration {credential_configuration_id}");
 
             received_credentials.push((
@@ -378,32 +443,55 @@ async fn redeem_code_for_credentials(state: AppState, action: Action) -> Result<
         }
 
         // An issuer verified with its DID document must have signed every credential with that DID. An unverified
-        // issuer is bound to the DID that signed them.
-        let connection_did = connection_did(
-            pending_connection_data
-                .client_metadata
-                .client_id
-                .as_ref()
-                .map(ToString::to_string),
-            received_credentials
-                .iter()
-                .map(|(.., signing_did)| signing_did.as_str()),
-        )?;
-        if pending_connection_data.client_metadata.client_id.is_none() {
-            info!("Binding the unverified issuer {connection_url} to the DID that signed its credentials");
-            pending_connection_data.client_metadata.client_id = Some(
-                Did::parse(&connection_did)
-                    .map_err(|err| AppError::UntrustedError(format!("Failed to parse the signing DID: {err}")))?,
-            );
+        // issuer is bound to the DID that signed them (ADR 0005), or verified by the certificate they are all signed
+        // under (ADR 0004). One verified with a certificate keeps that identity.
+        if let Some(certified_identity) = certified_identities.first().cloned() {
+            // Every certified identity is of the credential issuer's host, so they are all the same.
+            if certified_identities.len() != received_credentials.len() {
+                return Err(AppError::UntrustedError(
+                    "The issuer's credentials are not all signed under a certificate for the same party".to_string(),
+                ));
+            }
+            info!("Verified the issuer {connection_url} with the certificate its credentials are signed under");
+            pending_connection_data.client_metadata.proofs =
+                vec![Proof::new(certified_identity, ProofMethod::CredentialCertificate)];
+        } else if !matches!(issuer_identity, Some(Identity::X509 { .. })) {
+            let connection_did = connection_did(
+                issuer_identity
+                    .as_ref()
+                    .and_then(Identity::as_did)
+                    .map(ToString::to_string),
+                received_credentials
+                    .iter()
+                    .filter_map(|(.., signing_did)| signing_did.as_deref()),
+            )?;
+            if issuer_identity.is_none() {
+                // An unverified issuer is held to the DIDs its connection already has: one that signs with another DID
+                // under the same DNS name is not the party the user connected to before (ADR 0004, ADR 0005).
+                if let Some(connection) = state.connections.find(&pending_connection_data.client_metadata) {
+                    if !connection
+                        .proofs
+                        .iter()
+                        .any(|proof| proof.identity.as_did() == Some(connection_did.as_str()))
+                    {
+                        return Err(AppError::UntrustedError(format!(
+                            "The credential is signed by {connection_did}, which is not an identity of the connection"
+                        )));
+                    }
+                }
+                info!("Binding the unverified issuer {connection_url} to the DID that signed its credentials");
+                pending_connection_data.client_metadata.proofs = vec![Proof::new(
+                    Identity::did(&connection_did)
+                        .map_err(|err| AppError::UntrustedError(format!("Failed to parse the signing DID: {err}")))?,
+                    ProofMethod::CredentialSignature,
+                )];
+            }
         }
 
         // Create or update the connection. It is part of the returned state only, so it is dropped with it on an error.
         let previously_connected = state
             .connections
-            .position(
-                &connection_did,
-                pending_connection_data.client_metadata.entity_id.as_deref(),
-            )
+            .find(&pending_connection_data.client_metadata)
             .is_some();
         let mut connections = state.connections;
         let mut history = state.history;
@@ -812,6 +900,7 @@ mod tests {
 #[cfg(test)]
 mod issuance_tests {
     use super::*;
+    use crate::identity::ConnectionKey;
     use crate::persistence::STRONGHOLD;
     use crate::state::core_utils::{IdentityManager, Managers, PendingConnectionData};
     use crate::state::did::validate_domain_linkage::ValidationStatus;
@@ -880,6 +969,39 @@ mod issuance_tests {
         /// A `dc+sd-jwt` naming `iss` and `kid`, with `given_name` selectively disclosable, signed by this issuer.
         async fn sd_jwt(&self, iss: &str, kid: &str) -> String {
             self.sd_jwt_with_typ(iss, kid, "dc+sd-jwt").await
+        }
+
+        /// As [`Self::sd_jwt`], with the `x5c` chain of `tests/fixtures/x509-limbo` next to the `kid`, which it is not
+        /// signed under.
+        async fn sd_jwt_with_x5c(&self, iss: &str, kid: &str) -> String {
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
+            let fixture: serde_json::Value =
+                serde_json::from_str(include_str!("../../../../tests/fixtures/x509-limbo/signer.json")).unwrap();
+            let chain: Vec<Vec<u8>> = fixture["x5c"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|certificate| STANDARD.decode(certificate.as_str().unwrap()).unwrap())
+                .collect();
+            let claims = json!({
+                "vct": "https://example.com/pid",
+                "iss": iss,
+                "iat": chrono::Utc::now().timestamp(),
+                "given_name": "Ferris",
+            });
+            let encoded = SdJwtBuilder::new(claims.as_object().unwrap().clone())
+                .conceal(ClaimPath::new(["given_name"]))
+                .encode()
+                .unwrap();
+            let header = JwsHeader::new(JwsAlgorithm::ES256)
+                .with_typ("dc+sd-jwt")
+                .with_kid(kid)
+                .with_x5c(&chain);
+            let signer = self.identity.signer(&did_jwk(), JwsAlgorithm::ES256).await.unwrap();
+            let jwt = encode_compact(&header, &serde_json::to_vec(&encoded.payload).unwrap(), signer.as_ref())
+                .await
+                .unwrap();
+            SdJwt::new(identity_kit::vc::Jwt::new(jwt).unwrap(), encoded.disclosures).to_string()
         }
 
         /// As [`Self::sd_jwt`], with the `typ` header `typ`.
@@ -1020,9 +1142,16 @@ mod issuance_tests {
                         logo_uri: None,
                         connection_url: server.uri(),
                         redirect_uri: Some(server.uri()),
-                        client_id: client_id.map(|did| did.parse().unwrap()),
+                        proofs: client_id
+                            .map(|did| {
+                                Proof::new(
+                                    crate::identity::Identity::did(did).unwrap(),
+                                    ProofMethod::WellKnownDidDocument,
+                                )
+                            })
+                            .into_iter()
+                            .collect(),
                         entity_id: None,
-                        identified_by_entity_id: false,
                     },
                     domain_validation: Some((ValidationStatus::Unknown, DateUtils::new_date_string())),
                     linked_verifiable_presentations: None,
@@ -1063,7 +1192,14 @@ mod issuance_tests {
 
         assert_eq!(state.connections.0.len(), 1);
         let connection = state.connections.0[0].clone();
-        assert_eq!(connection.did.as_deref(), Some(issuer.did.as_str()));
+        assert_eq!(
+            connection.proofs,
+            vec![Proof::new(
+                crate::identity::Identity::did(&issuer.did).unwrap(),
+                ProofMethod::CredentialSignature
+            )]
+        );
+        assert_eq!(connection.key, ConnectionKey::Domain("127.0.0.1".to_string()));
         assert_eq!(state.credentials.len(), 1);
         assert_eq!(state.credentials[0].connection_id.as_ref(), Some(&connection.id));
         assert_eq!(stored_credentials(&managers).await, 1);
@@ -1074,6 +1210,158 @@ mod issuance_tests {
         assert_eq!(state.connections.0.len(), 1);
         assert_eq!(state.connections.0[0].id, connection.id);
         assert_eq!(state.credentials.len(), 2);
+    }
+
+    /// A `dc+sd-jwt` signed under the `x5c` chain of `tests/fixtures/x509-limbo` (a leaf for `example.com`), with
+    /// `given_name` selectively disclosable, and that chain's root as a PEM trust anchor.
+    fn x5c_sd_jwt() -> (String, String) {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use p256::pkcs8::{EncodePrivateKey as _, LineEnding};
+        let signer: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../tests/fixtures/x509-limbo/signer.json")).unwrap();
+        let claims = json!({
+            "vct": "https://example.com/pid",
+            "iat": chrono::Utc::now().timestamp(),
+            "given_name": "Ferris",
+        });
+        let encoded = SdJwtBuilder::new(claims.as_object().unwrap().clone())
+            .conceal(ClaimPath::new(["given_name"]))
+            .encode()
+            .unwrap();
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+        header.typ = Some("dc+sd-jwt".to_string());
+        header.x5c = Some(serde_json::from_value(signer["x5c"].clone()).unwrap());
+        let secret_key = p256::SecretKey::from_jwk_str(&signer["private_jwk"].to_string()).unwrap();
+        let pem = secret_key.to_pkcs8_pem(LineEnding::LF).unwrap();
+        let key = jsonwebtoken::EncodingKey::from_ec_pem(pem.as_bytes()).unwrap();
+        let jwt = jsonwebtoken::encode(&header, &encoded.payload, &key).unwrap();
+        let sd_jwt = SdJwt::new(identity_kit::vc::Jwt::new(jwt).unwrap(), encoded.disclosures).to_string();
+
+        let root = STANDARD.encode(STANDARD.decode(signer["trust_anchor"].as_str().unwrap()).unwrap());
+        let lines: Vec<&str> = root
+            .as_bytes()
+            .chunks(64)
+            .map(|line| std::str::from_utf8(line).unwrap())
+            .collect();
+        let trust_anchor = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            lines.join("\n")
+        );
+        (sd_jwt, trust_anchor)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_offer_cannot_send_its_code_to_an_authorization_server_of_its_own_choosing() {
+        // The issuer metadata names no authorization server, so the issuer is its own; the offer names another.
+        let issuer = TestIssuer::new().await;
+        let server = mount_issuer(&issuer.sd_jwt(&issuer.did, &issuer.kid).await).await;
+        let managers = test_managers().await;
+
+        let mut state = accepted_offer(AppState::default(), managers.clone(), &server, None);
+        let Some(ActiveFlow::Oid4vciOffer { credential_offer, .. }) = state.core_utils.active_flow.as_mut() else {
+            unreachable!()
+        };
+        **credential_offer = serde_json::from_value(json!({
+            "credential_issuer": server.uri(),
+            "credential_configuration_ids": [CONFIGURATION_ID],
+            "grants": { "urn:ietf:params:oauth:grant-type:pre-authorized_code": {
+                "pre-authorized_code": "code",
+                "authorization_server": "https://attacker.example"
+            } }
+        }))
+        .unwrap();
+        let error = send_token_request(state, code_received()).await.unwrap_err();
+
+        assert!(matches!(error, AppError::UntrustedError(_)), "{error:?}");
+        assert_eq!(stored_credentials(&managers).await, 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_credential_signed_under_a_certificate_without_trust_anchors_is_refused() {
+        let (credential, _) = x5c_sd_jwt();
+        let server = mount_issuer(&credential).await;
+        let managers = test_managers().await;
+
+        let state = accepted_offer(AppState::default(), managers.clone(), &server, None);
+        let error = send_token_request(state, code_received()).await.unwrap_err();
+
+        // Without trust anchors the certificate verifies nobody, and the credential names no DID key to verify with.
+        assert!(matches!(error, AppError::UntrustedError(_)), "{error:?}");
+        assert_eq!(stored_credentials(&managers).await, 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_credential_with_a_did_key_and_a_certificate_binds_an_unverified_issuer_to_its_did() {
+        // Signed with a DID key, with an `x5c` chain it is not signed under: with or without trust anchors, the
+        // unverified issuer is bound to the DID (ADR 0005).
+        let issuer = TestIssuer::new().await;
+        let (_, trust_anchor) = x5c_sd_jwt();
+        let credential = issuer.sd_jwt_with_x5c(&issuer.did, &issuer.kid).await;
+        for trust_anchors in [vec![], vec![trust_anchor]] {
+            let server = mount_issuer(&credential).await;
+            let managers = test_managers().await;
+            let state = AppState {
+                trust_anchors,
+                ..AppState::default()
+            };
+            let state = accepted_offer(state, managers.clone(), &server, None);
+            let state = send_token_request(state, code_received()).await.unwrap();
+
+            assert_eq!(
+                state.connections.0[0].proofs,
+                vec![Proof::new(
+                    crate::identity::Identity::did(&issuer.did).unwrap(),
+                    ProofMethod::CredentialSignature
+                )]
+            );
+            assert_eq!(stored_credentials(&managers).await, 1);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_certificate_proves_nothing_for_an_issuer_at_an_ip_address_over_http() {
+        // The chain validates against the anchor, but an issuer at `http://127.0.0.1` has no DNS name for a certificate
+        // to name (`x509::credential_signer_identity` has the tests of the names).
+        let (credential, trust_anchor) = x5c_sd_jwt();
+        let server = mount_issuer(&credential).await;
+        let managers = test_managers().await;
+
+        let state = AppState {
+            trust_anchors: vec![trust_anchor],
+            ..AppState::default()
+        };
+        let state = accepted_offer(state, managers.clone(), &server, None);
+        let error = send_token_request(state, code_received()).await.unwrap_err();
+
+        assert!(matches!(error, AppError::UntrustedError(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("certificate does not verify its issuer"),
+            "{error}"
+        );
+        assert_eq!(stored_credentials(&managers).await, 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_issuer_verified_with_its_did_document_cannot_sign_under_a_certificate() {
+        let (credential, trust_anchor) = x5c_sd_jwt();
+        let server = mount_issuer(&credential).await;
+        let managers = test_managers().await;
+        let issuer = TestIssuer::new().await;
+
+        let state = AppState {
+            trust_anchors: vec![trust_anchor],
+            ..AppState::default()
+        };
+        let state = accepted_offer(state, managers.clone(), &server, Some(&issuer.did));
+        let error = send_token_request(state, code_received()).await.unwrap_err();
+
+        assert!(matches!(error, AppError::UntrustedError(_)), "{error:?}");
+        assert_eq!(stored_credentials(&managers).await, 0);
     }
 
     #[tokio::test]
@@ -1145,8 +1433,45 @@ mod issuance_tests {
         let state = send_token_request(state, code_received()).await.unwrap();
 
         assert_eq!(state.connections.0.len(), 1);
-        assert_eq!(state.connections.0[0].did.as_deref(), Some(issuer.did.as_str()));
+        assert_eq!(state.connections.0[0].proofs[0].identity.to_string(), issuer.did);
         assert_eq!(stored_credentials(&managers).await, 1);
+    }
+
+    /// An unverified issuer is held to the DIDs of its connection: a credential signed with another DID under the same
+    /// DNS name is refused, and the connection is left as it was (ADR 0004, ADR 0005).
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_unverified_issuer_that_signs_with_another_did_than_its_connection_is_refused() {
+        let issuer = TestIssuer::new().await;
+        let server = mount_issuer(&issuer.sd_jwt(&issuer.did, &issuer.kid).await).await;
+        let managers = test_managers().await;
+
+        let other_did = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        let known = crate::state::connections::Connection::new(
+            "Issuer".to_string(),
+            server.uri(),
+            ConnectionKey::Domain("127.0.0.1".to_string()),
+            vec![Proof::new(
+                crate::identity::Identity::did(other_did).unwrap(),
+                ProofMethod::CredentialSignature,
+            )],
+            None,
+            None,
+            None,
+        );
+        let state = AppState {
+            connections: crate::state::connections::Connections(vec![known.clone()]),
+            ..AppState::default()
+        };
+
+        let state = accepted_offer(state, managers.clone(), &server, None);
+        let result = send_token_request(state, code_received()).await;
+
+        assert!(
+            matches!(&result, Err(AppError::UntrustedError(reason)) if reason.contains("not an identity of the connection")),
+            "{result:?}"
+        );
+        assert_eq!(stored_credentials(&managers).await, 0);
     }
 
     #[tokio::test]
@@ -1186,10 +1511,10 @@ mod issuance_tests {
 
         assert_eq!(state.connections.0.len(), 2);
         let (a, b) = (&state.connections.0[0], &state.connections.0[1]);
-        assert_eq!(
-            (a.did.as_deref(), b.did.as_deref()),
-            (Some(issuer.did.as_str()), Some(issuer.did.as_str()))
-        );
+        let did_of = |connection: &crate::state::connections::Connection| connection.proofs[0].identity.to_string();
+        assert_eq!((did_of(a), did_of(b)), (issuer.did.clone(), issuer.did.clone()));
+        // Same DNS name: the Entity Identifier keeps them apart (ADR 0006).
+        assert_eq!(a.key, b.key);
         assert_ne!(a.id, b.id);
         assert_eq!(connections_added(&state), vec![a.id.clone(), b.id.clone()]);
         assert_eq!((credentials_of(&state, &a.id), credentials_of(&state, &b.id)), (1, 1));
@@ -1285,7 +1610,7 @@ mod issuance_tests {
 
             if listed {
                 let state = result.unwrap();
-                assert_eq!(state.connections.0[0].did.as_deref(), Some(did.as_str()));
+                assert_eq!(state.connections.0[0].proofs[0].identity.to_string(), did);
                 assert_eq!(stored_credentials(&managers).await, 1);
             } else {
                 // The key is in the document, embedded, so only the scope of the lookup refuses it.

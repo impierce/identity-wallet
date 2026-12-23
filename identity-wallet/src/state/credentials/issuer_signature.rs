@@ -70,10 +70,11 @@ async fn verify_sd_jwt(token: &str, subject: &Subject) -> Result<(), AppError> {
     let untrusted =
         |reason: String| AppError::UntrustedError(format!("The credential's signature is invalid: {reason}"));
 
-    let sd_jwt = SdJwt::parse(token).map_err(|err| untrusted(format!("not an SD-JWT: {err}")))?;
+    // Fixed reasons: identity-kit's errors name the disclosure, a claim value (ADR 0003).
+    let sd_jwt = SdJwt::parse(token).map_err(|_| untrusted("not an SD-JWT".to_string()))?;
     sd_jwt
         .process()
-        .map_err(|err| untrusted(format!("its disclosures do not match: {err}")))?;
+        .map_err(|_| untrusted("a disclosure does not match a digest of its signed payload".to_string()))?;
 
     let kid =
         extract_normalized_did_kid_from_jwt(sd_jwt.jwt().as_str()).map_err(|err| untrusted(format!("{err:#}")))?;

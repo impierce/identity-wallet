@@ -440,8 +440,7 @@ const es_ES = {
     },
     DETAILS: {
       TITLE: 'Detalles de conexión',
-      DID: 'DID',
-      ENTITY_ID: 'Identificador de entidad',
+      IDENTITY: 'Identidad',
       VIEW_ON_EXPLORER: 'Ver en el explorador',
     },
   },
