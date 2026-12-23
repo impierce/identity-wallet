@@ -1,7 +1,7 @@
 use crate::identity::{Identity, Proof, ProofMethod};
 use crate::{
     error::AppError::{self, *},
-    http_client::{fetch_public_destination, is_refused_destination, PublicDestinationHttpClient},
+    http_client::{fetch_public_destination, is_refused_destination, plain_http_allowed, PublicDestinationHttpClient},
     logging::url_host,
     state::{
         actions::{listen, Action},
@@ -52,6 +52,9 @@ enum ParsedQrCode {
         Option<Box<FederationVerifier>>,
     ),
     Oid4vci(Box<CredentialOfferParameters>),
+    /// An OpenID4VP request of a Verifier with the `x509_san_dns:` prefix, verified under an `x5c` chain that validates
+    /// against a trust anchor, with the identity the certificate proves (ADR 0004).
+    Oid4vpX509(Box<AuthorizationRequest<Object<OID4VP>>>, Identity),
 }
 
 /// The domain validation message of an OID4VCI issuer that publishes no DID document (ADR 0005).
@@ -80,7 +83,7 @@ pub async fn accept_connection(state: AppState, action: Action) -> Result<AppSta
         };
 
         let (client_metadata, active_flow) =
-            get_client_metadata_init_active_flow(parsed_qr_code.clone(), &state.trust_anchors).await?;
+            get_client_metadata_init_active_flow(parsed_qr_code.clone(), &state.x509_trust_anchors()).await?;
         info!(
             "Retrieved client metadata of {} with {} proof(s)",
             crate::logging::url_host(&client_metadata.connection_url),
@@ -293,15 +296,32 @@ async fn parse_qr_code(state: &AppState, qr_code_scanned: String) -> Result<Pars
         .ok_or(MissingManagerError("identity"))?
         .provider_manager;
 
-    // UniMe knows a verifier by its DID or its Entity Identifier, and a request made under either has to be signed
+    // UniMe knows a verifier by its DID, its Entity Identifier or the DNS name of its certificate, and a request made
+    // under any of them has to be signed
     // (OpenID4VP 1.0, Section 5.9.3). The client's name, its Response Endpoint and what it asks for are all taken from
     // the request: one that is signed by nobody can have been written by anyone, in any verifier's name.
     if is_unsigned_authorization_request(&qr_code_scanned) {
         return Err(UntrustedError("The authorization request is not signed".to_string()));
     }
 
-    let generic_authorization_request = match &federation_verifier {
-        Some(verifier) => {
+    // A Verifier identified by a certificate signs under an `x5c` chain that validates against a trust anchor (OpenID4VP
+    // 1.0, Section 5.9.3, ADR 0004).
+    let x509_identity = match federation_verifier::request_client_id(&qr_code_scanned)
+        .filter(|client_id| siopv2::x509::has_x509_prefix(client_id))
+    {
+        Some(_) => Some(x509_verifier_identity(state, provider_manager, &qr_code_scanned).await?),
+        None => None,
+    };
+
+    let generic_authorization_request = match (&federation_verifier, &x509_identity) {
+        // A Client Identifier has one prefix: `openid_federation:` and an X.509 one exclude each other.
+        (Some(_), Some(_)) => {
+            return Err(UntrustedError(
+                "The request names both an Entity Identifier and a certificate".to_string(),
+            ))
+        }
+        (None, Some((authorization_request, _))) => authorization_request.clone(),
+        (Some(verifier), None) => {
             let jwks = verifier.jwks.clone();
             let mut authorization_request = provider_manager
                 .validate_request_with_keys(qr_code_scanned.clone(), move |_| async move { Ok(jwks) })
@@ -319,7 +339,7 @@ async fn parse_qr_code(state: &AppState, qr_code_scanned: String) -> Result<Pars
             federation_verifier::with_verifier_metadata(&mut authorization_request, verifier);
             authorization_request
         }
-        None => provider_manager
+        (None, None) => provider_manager
             .validate_request(qr_code_scanned.clone())
             .await
             .map_err(|_| InvalidQRCodeError(qr_code_scanned.clone()))?,
@@ -335,6 +355,19 @@ async fn parse_qr_code(state: &AppState, qr_code_scanned: String) -> Result<Pars
             oid4vp_refusal::send_error_response(&response_uri, state, &refusal).await;
         }
         return Err(UnsupportedError(refusal.description));
+    }
+
+    // The X.509 prefixes are defined by OpenID4VP 1.0 (Section 5.9.3): a SIOPv2 request with one is not supported.
+    if let Some((_, identity)) = x509_identity {
+        return AuthorizationRequest::<Object<OID4VP>>::from_generic(&generic_authorization_request)
+            .map(|oid4vp_authorization_request| {
+                ParsedQrCode::Oid4vpX509(Box::new(oid4vp_authorization_request), identity)
+            })
+            .map_err(|_| {
+                UnsupportedError(
+                    "Only OpenID4VP requests are supported with an X.509 Client Identifier Prefix".to_string(),
+                )
+            });
     }
 
     // The prefix is defined by OpenID4VP 1.0 (Section 5.9.3): a SIOPv2 request with it is not supported.
@@ -365,6 +398,72 @@ async fn parse_qr_code(state: &AppState, qr_code_scanned: String) -> Result<Pars
     } else {
         Err(InvalidAuthorizationRequest(Box::new(generic_authorization_request)))
     }
+}
+
+/// Verifies the request `qr_code_scanned` of a Verifier whose Client Identifier has an X.509 prefix under the `x5c`
+/// chain of its Request Object, against the wallet's trust anchors, and returns it with the identity the certificate
+/// proves: the DNS name of `x509_san_dns:`. A request under `x509_hash:` names a certificate, not a party UniMe can show
+/// and find a connection by, and is refused.
+async fn x509_verifier_identity(
+    state: &AppState,
+    provider_manager: &oid4vc_manager::ProviderManager,
+    qr_code_scanned: &str,
+) -> Result<(AuthorizationRequest<Object>, Identity), AppError> {
+    // Refused before anything is fetched: UniMe has no identity to show for a certificate hash.
+    if federation_verifier::request_client_id(qr_code_scanned)
+        .is_some_and(|client_id| client_id.starts_with(siopv2::x509::HASH_PREFIX))
+    {
+        return Err(UnsupportedError(
+            "A Verifier identified by the hash of its certificate (`x509_hash:`) is not supported".to_string(),
+        ));
+    }
+    let trust_anchors = state.x509_trust_anchors();
+    if trust_anchors.is_empty() {
+        return Err(UntrustedError(
+            "The Verifier is identified by a certificate, but UniMe trusts no certificate authority".to_string(),
+        ));
+    }
+    let resolver = crate::x509::resolver(&trust_anchors).map_err(|err| UntrustedError(format!("{err:#}")))?;
+    let (authorization_request, client) = provider_manager
+        .validate_request_with_x509(qr_code_scanned.to_string(), &siopv2::X509Trust::new(resolver))
+        .await
+        .map_err(|err| {
+            // An error of the download can name the `request_uri`, which gives access to the request (ADR 0003).
+            if is_fetch_error(&err) {
+                warn!("Could not fetch the request of a Verifier identified by a certificate");
+                return AppError::DownloadAborted("the request of the Verifier could not be fetched");
+            }
+            warn!("Refused the request of a Verifier identified by a certificate: {err:#}");
+            UntrustedError(format!(
+                "The request is not signed under a certificate UniMe trusts, or is not valid: {err}"
+            ))
+        })?;
+    // The library binds the host of the Response URI to the certificate, not its scheme: the presentation must not be
+    // sent in the clear.
+    let response_uri = authorization_request.body.uri.uri();
+    if !(response_uri.scheme() == "https" || (response_uri.scheme() == "http" && plain_http_allowed())) {
+        return Err(UntrustedError(
+            "The Verifier's response URI is not an https URL".to_string(),
+        ));
+    }
+    match client.identifier {
+        siopv2::X509ClientIdentifier::SanDns(dns_name) => {
+            info!("Verified the request of Verifier {dns_name} with its certificate");
+            Ok((authorization_request, Identity::X509 { dns_name }))
+        }
+        _ => Err(UnsupportedError(
+            "A Verifier identified by the hash of its certificate (`x509_hash:`) is not supported".to_string(),
+        )),
+    }
+}
+
+/// Whether `error` comes from downloading the request, and can name its URL.
+fn is_fetch_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<reqwest::Error>()
+            || cause.is::<reqwest_middleware::Error>()
+            || cause.is::<reqwest_retry::RetryError>()
+    })
 }
 
 /// Whether `request` carries its parameters in the open, and not in a signed Request Object (`request` or
@@ -400,6 +499,14 @@ async fn get_client_metadata_init_active_flow(
             };
             Ok((client_metadata, active_flow))
         }
+        ParsedQrCode::Oid4vpX509(oid4vp_authorization_request, identity) => {
+            let client_metadata = oid4vp_client_metadata(&oid4vp_authorization_request, identity).await?;
+            let active_flow = ActiveFlow::Oid4vp {
+                authorization_request: oid4vp_authorization_request,
+                is_interactive: false,
+            };
+            Ok((client_metadata, active_flow))
+        }
         ParsedQrCode::Oid4vci(credential_offer) => {
             let client_metadata = get_oid4vci_client_metadata(&credential_offer, trust_anchors).await?;
             let active_flow = ActiveFlow::Oid4vciOffer {
@@ -418,7 +525,7 @@ async fn get_siopv2_client_metadata(
     let redirect_uri = siopv2_authorization_request.body.uri.uri().clone();
     let connection_url = normalize_connection_url(&redirect_uri);
 
-    // Verifiers keep DID identities until openid4vc verifies requests signed under `x5c` (ADR 0004).
+    // A SIOPv2 Verifier is identified by its DID (ADR 0004).
     let identity = Identity::Did(client_did(&siopv2_authorization_request.body.client_id)?.to_string());
 
     Ok(match &siopv2_authorization_request.body.extension.client_metadata {
@@ -451,13 +558,22 @@ async fn get_siopv2_client_metadata(
     })
 }
 
+/// The client metadata of a Verifier identified by its DID, which signed its request.
 pub(crate) async fn get_oid4vp_client_metadata(
     oid4vp_authorization_request: &AuthorizationRequest<Object<OID4VP>>,
 ) -> Result<ClientMetadata, AppError> {
+    let identity = Identity::Did(client_did(&oid4vp_authorization_request.body.client_id)?.to_string());
+    oid4vp_client_metadata(oid4vp_authorization_request, identity).await
+}
+
+/// The client metadata of a Verifier with `identity`, by which its request is signed: a DID, or the DNS name of a
+/// certificate.
+async fn oid4vp_client_metadata(
+    oid4vp_authorization_request: &AuthorizationRequest<Object<OID4VP>>,
+    identity: Identity,
+) -> Result<ClientMetadata, AppError> {
     let redirect_uri = oid4vp_authorization_request.body.uri.uri().clone();
     let connection_url = normalize_connection_url(&redirect_uri);
-    // Verifiers keep DID identities until openid4vc verifies requests signed under `x5c` (ADR 0004).
-    let identity = Identity::Did(client_did(&oid4vp_authorization_request.body.client_id)?.to_string());
 
     Ok(match &oid4vp_authorization_request.body.extension.client_metadata {
         ClientMetadataResource::ClientMetadata {
@@ -693,9 +809,9 @@ pub(crate) fn federation_entity_id(entity_id: Option<&str>, fallback: &url::Url)
 /// DID (SIOPv2, and Verifiers predating the prefix). The Request Object is verified with a key of that DID.
 ///
 /// Any other prefix is refused, also when a DID follows it: `x509_san_dns:`, `x509_hash:`, `verifier_attestation:`
-/// and `redirect_uri:` are authenticated by other means than a DID (OpenID4VP 1.0, Section 5.9.3), which UniMe does
-/// not support. Taking the DID after such a prefix would let anyone sign a request with a DID of their own and have it
-/// shown as the connection of the DID they name.
+/// and `redirect_uri:` are authenticated by other means than a DID (OpenID4VP 1.0, Section 5.9.3); X.509 requests are
+/// verified by `x509_verifier_identity` before this is reached. Taking the DID after such a prefix would let anyone
+/// sign a request with a DID of their own and have it shown as the connection of the DID they name.
 fn client_did(client_id: &str) -> Result<Did, AppError> {
     let did = client_id.strip_prefix("decentralized_identifier:").unwrap_or(client_id);
     if !did.starts_with("did:") {
@@ -2718,5 +2834,221 @@ qSK+GzoHMODhZt6M0RjEMnJce0uhRANCAASIineSAAd6cZY73foUz6Diwd8hNQjx
             federation_member(&entity_id, Some(&metadata)).name,
             "member.example.com"
         );
+    }
+
+    mod x509_verifiers {
+        //! Verifiers with an `x509_san_dns:` Client Identifier (OpenID4VP 1.0, Section 5.9.3), signing under the test
+        //! PKI of `tests/fixtures/x509-verifier`.
+        use super::*;
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        const CLIENT_ID: &str = "x509_san_dns:verifier.example";
+        const RESPONSE_URI: &str = "https://verifier.example/post";
+
+        fn fixture(name: &str) -> String {
+            let path = format!("{}/tests/fixtures/x509-verifier/{name}", env!("CARGO_MANIFEST_DIR"));
+            std::fs::read_to_string(path).unwrap()
+        }
+
+        /// The base64 DER of the certificate `name`, for an `x5c`.
+        fn x5c_entry(name: &str) -> String {
+            let pem = fixture(&format!("{name}.pem"));
+            let body: String = pem.lines().filter(|line| !line.starts_with("-----")).collect();
+            STANDARD.encode(STANDARD.decode(body).unwrap())
+        }
+
+        /// A Request Object of `client_id` with Response Mode `direct_post` to `response_uri`, signed with the key of
+        /// `leaf` and carrying `leaf` and the intermediate CA.
+        fn request_object(client_id: &str, response_uri: &str, leaf: &str) -> String {
+            let mut header = Header::new(Algorithm::ES256);
+            header.typ = Some("oauth-authz-req+jwt".to_string());
+            header.x5c = Some(vec![x5c_entry(leaf), x5c_entry("intermediate")]);
+            let claims = json!({
+                "client_id": client_id,
+                "response_type": "vp_token",
+                "response_mode": "direct_post",
+                "response_uri": response_uri,
+                "nonce": "nonce",
+                "state": "state",
+                "dcql_query": { "credentials": [{
+                    "id": "pid", "format": "dc+sd-jwt", "meta": { "vct_values": ["urn:eudi:pid:1"] }
+                }] },
+                "client_metadata": {
+                    "client_name": CLIENT_NAME,
+                    "vp_formats_supported": { "dc+sd-jwt": { "sd-jwt_alg_values": ["ES256"] } }
+                },
+            });
+            let key = EncodingKey::from_ec_pem(fixture(&format!("{leaf}.key")).as_bytes()).unwrap();
+            encode(&header, &claims, &key).unwrap()
+        }
+
+        fn by_value(client_id: &str, request_object: &str) -> String {
+            federation_request(client_id, "request", request_object)
+        }
+
+        async fn state_trusting(anchor: &str) -> AppState {
+            AppState {
+                trust_anchors: vec![fixture(anchor)],
+                ..test_state().await
+            }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn a_request_signed_under_a_certificate_of_the_trust_anchor_identifies_the_verifier_by_its_dns_name() {
+            *ASSETS_DIR.lock().unwrap() = TempDir::new().unwrap().keep();
+            let state = state_trusting("root.pem").await;
+
+            // Also with the DNS name in another case: it is compared and kept in lower case.
+            for client_id in [CLIENT_ID, "x509_san_dns:Verifier.Example"] {
+                let request = by_value(client_id, &request_object(client_id, RESPONSE_URI, "leaf"));
+                let parsed = parse_qr_code(&state, request).await.unwrap();
+                let ParsedQrCode::Oid4vpX509(_, ref identity) = parsed else {
+                    panic!("not an X.509 request: {parsed:?}");
+                };
+                let verifier = Identity::X509 {
+                    dns_name: "verifier.example".to_string(),
+                };
+                assert_eq!(identity, &verifier);
+
+                let (client_metadata, active_flow) = get_client_metadata_init_active_flow(parsed, &[]).await.unwrap();
+                assert_eq!(client_metadata.client_name, CLIENT_NAME);
+                assert_eq!(
+                    client_metadata.proofs,
+                    vec![Proof::new(verifier, ProofMethod::SignedRequest)]
+                );
+                assert_eq!(
+                    client_metadata.connection_key(),
+                    Some(crate::identity::ConnectionKey::Domain("verifier.example".to_string()))
+                );
+                assert!(matches!(active_flow, ActiveFlow::Oid4vp { .. }));
+            }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn a_request_by_reference_is_fetched_and_verified() {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/request"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(request_object(
+                    CLIENT_ID,
+                    RESPONSE_URI,
+                    "leaf",
+                )))
+                .expect(1)
+                .mount(&mock_server)
+                .await;
+            let state = state_trusting("root.pem").await;
+
+            let request = federation_request(CLIENT_ID, "request_uri", &format!("{}/request", mock_server.uri()));
+            assert!(matches!(
+                parse_qr_code(&state, request).await.unwrap(),
+                ParsedQrCode::Oid4vpX509(..)
+            ));
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn without_trust_anchors_a_request_is_refused_before_it_is_fetched() {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/request"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(request_object(
+                    CLIENT_ID,
+                    RESPONSE_URI,
+                    "leaf",
+                )))
+                .expect(0)
+                .mount(&mock_server)
+                .await;
+            let state = test_state().await;
+
+            let request = federation_request(CLIENT_ID, "request_uri", &format!("{}/request", mock_server.uri()));
+            let error = parse_qr_code(&state, request).await.unwrap_err();
+            assert!(matches!(error, AppError::UntrustedError(_)), "{error:?}");
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn a_request_not_signed_under_a_valid_certificate_of_its_dns_name_is_refused() {
+            let wildcard = "x509_san_dns:www.example.com";
+            for (anchor, client_id, response_uri, leaf) in [
+                // The chain leads to another root than the trust anchor.
+                ("other-root.pem", CLIENT_ID, RESPONSE_URI, "leaf"),
+                // The leaf has expired.
+                ("root.pem", CLIENT_ID, RESPONSE_URI, "leaf-expired"),
+                // The leaf names no other DNS name.
+                (
+                    "root.pem",
+                    "x509_san_dns:other.example",
+                    "https://other.example/post",
+                    "leaf",
+                ),
+                // A wildcard certifies no host.
+                ("root.pem", wildcard, "https://www.example.com/post", "leaf-wildcard"),
+                // The Response URI is on another host than the DNS name (OpenID4VP 1.0, Section 5.9.3).
+                ("root.pem", CLIENT_ID, "https://attacker.example/post", "leaf"),
+            ] {
+                let state = state_trusting(anchor).await;
+                let request = by_value(client_id, &request_object(client_id, response_uri, leaf));
+                let error = parse_qr_code(&state, request).await.unwrap_err();
+                assert!(
+                    matches!(error, AppError::UntrustedError(_)),
+                    "{leaf} for {client_id}: {error:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn the_client_identifier_of_the_request_object_must_be_the_requests() {
+            let state = state_trusting("root.pem").await;
+            let request = by_value(
+                "x509_san_dns:alt.example",
+                &request_object(CLIENT_ID, RESPONSE_URI, "leaf"),
+            );
+            let error = parse_qr_code(&state, request).await.unwrap_err();
+            assert!(matches!(error, AppError::UntrustedError(_)), "{error:?}");
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn an_x509_hash_verifier_is_refused_before_its_request_is_fetched() {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&mock_server)
+                .await;
+            let state = state_trusting("root.pem").await;
+
+            let request = federation_request(
+                "x509_hash:47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU",
+                "request_uri",
+                &format!("{}/request", mock_server.uri()),
+            );
+            let error = parse_qr_code(&state, request).await.unwrap_err();
+            assert!(matches!(error, AppError::UnsupportedError(_)), "{error:?}");
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn an_error_fetching_the_request_names_no_request_uri() {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(404))
+                .mount(&mock_server)
+                .await;
+            let state = state_trusting("root.pem").await;
+
+            let request_uri = format!("{}/request/secret-session-token", mock_server.uri());
+            let request = federation_request(CLIENT_ID, "request_uri", &request_uri);
+            let error = parse_qr_code(&state, request).await.unwrap_err();
+            assert!(
+                !format!("{error} {error:?}").contains("secret-session-token"),
+                "{error:?}"
+            );
+        }
     }
 }

@@ -49,11 +49,16 @@ pub(crate) struct FederationVerifier {
 /// prefix and a Request Object, by value or by reference. Read before the request is validated, to know whose keys
 /// validate it. A request without a Request Object is refused without resolving anything (`validate_request`).
 pub(crate) fn federation_client_id(request: &str) -> Option<String> {
-    let client_id = AuthorizationRequest::<ByValue>::from_str(request)
+    request_client_id(request).filter(|client_id| client_id.starts_with(PREFIX))
+}
+
+/// The `client_id` parameter of the authorization request `request`, by value or by reference, before anything of it
+/// is verified.
+pub(crate) fn request_client_id(request: &str) -> Option<String> {
+    AuthorizationRequest::<ByValue>::from_str(request)
         .map(|request| request.body.client_id)
         .or_else(|_| AuthorizationRequest::<ByReference>::from_str(request).map(|request| request.body.client_id))
-        .ok()?;
-    client_id.starts_with(PREFIX).then_some(client_id)
+        .ok()
 }
 
 /// How long resolving a Verifier, its Entity Configuration and its Trust Chains, may take. The request is read and

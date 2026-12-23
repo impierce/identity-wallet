@@ -1,6 +1,7 @@
 use crate::logging::url_without_query;
 use crate::state::core_utils::helpers::download_logo;
 use crate::state::core_utils::{ActiveFlow, Oid4vciStage};
+use crate::state::credentials::authorization_server::select_authorization_server;
 use crate::state::credentials::credential_query_matching::{
     ensure_shareable, match_credential_queries, summarize_requested_credentials, with_last_shared,
 };
@@ -88,7 +89,7 @@ pub async fn handle_credential_offer(state: AppState, action: Action) -> Result<
         debug!("Credential issuer URL: {credential_issuer}");
 
         // Get the credential issuer metadata.
-        let applied = load_verified_credential_issuer_metadata(credential_issuer, &state.trust_anchors)
+        let applied = load_verified_credential_issuer_metadata(credential_issuer, &state.x509_trust_anchors())
             .await
             .map_err(GetCredentialIssuerMetadataError)?;
         let metadata_signed = applied.signed;
@@ -184,25 +185,13 @@ pub async fn handle_credential_offer(state: AppState, action: Action) -> Result<
                 // continue when UniMe receives the authorization code via during redirection back to the app from the
                 // browser. The frontend will then dispatch the `CodeReceived` action which will continue the flow.
                 } else if let Some(authorization_code) = authorization_code {
-                    let specified_authorization_server = authorization_code.authorization_server.as_ref();
-                    // Check that the specified authorization servers exist in the Credential Issuer Metadata's `authorization_servers` parameter.
-                    if let Some(specified_authorization_server) = specified_authorization_server {
-                        if !credential_issuer_metadata.authorization_servers.is_empty()
-                            && !credential_issuer_metadata
-                                .authorization_servers
-                                .contains(specified_authorization_server)
-                        {
-                            return Err(AppError::UntrustedError(format!(
-                                "The specified authorization server `{specified_authorization_server}` is not an accepted authorization server."
-                            )));
-                        }
-                    }
-
-                    let authorization_server_url = specified_authorization_server
-                        .or_else(|| credential_issuer_metadata.authorization_servers.first())
-                        .cloned()
-                        // Fall back to credential issuer url if no authorization server is specified.
-                        .unwrap_or(credential_issuer_url);
+                    // The authorization server named by the offer must be one of the issuer metadata's, or the
+                    // credential issuer itself when the metadata names none.
+                    let authorization_server_url = select_authorization_server(
+                        authorization_code.authorization_server.as_ref(),
+                        &credential_issuer_metadata,
+                        &credential_issuer_url,
+                    )?;
 
                     // Generate a random 128-byte code verifier (must be between 43 and 128 bytes)
                     let code_verifier = pkce::code_verifier(128);

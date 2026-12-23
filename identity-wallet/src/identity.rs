@@ -99,11 +99,17 @@ pub enum ProofMethod {
     /// `signed_metadata` signed under an `x5c` certificate chain that validates against a trust anchor and whose leaf
     /// certificate has the party's DNS name (OID4VCI 1.0 §11.2.3).
     SignedMetadata,
-    /// A request signed with a key of the DID (SIOPv2, OpenID4VP).
+    /// A request signed with a key of the DID (SIOPv2, OpenID4VP), or an OpenID4VP request of an `x509_san_dns:`
+    /// Verifier signed under an `x5c` certificate chain that validates against a trust anchor and whose leaf certificate
+    /// has the DNS name (OpenID4VP 1.0, Section 5.9.3).
     SignedRequest,
     /// An OpenID4VP request signed with a key of the `openid_credential_verifier` metadata in the Entity Configuration
     /// published at the party's Entity Identifier (ADR 0007).
     EntityConfiguration,
+    /// The credentials of an issuer verified neither by a DID document nor by signed metadata, signed under an `x5c`
+    /// certificate chain that validates against a trust anchor and whose leaf certificate has the party's DNS name
+    /// (SD-JWT VC §3.5, HAIP 1.0). Verified only once the credentials are received (ADR 0004).
+    CredentialCertificate,
     /// The DID that signs the credentials of an issuer that is not verified otherwise (ADR 0005). It verifies nobody: it
     /// only records the DID, so that later credentials of the issuer are held to it.
     CredentialSignature,
@@ -115,6 +121,12 @@ impl ProofMethod {
     /// Whether the method verifies who the party is.
     pub fn verifies(&self) -> bool {
         !matches!(self, Self::CredentialSignature)
+    }
+
+    /// Whether the method verifies a party as a verifier, by its request. A party that issues and verifies under one
+    /// DNS name has one connection with the proofs of both roles (ADR 0004).
+    pub fn is_verifiers(&self) -> bool {
+        matches!(self, Self::SignedRequest | Self::EntityConfiguration)
     }
 }
 

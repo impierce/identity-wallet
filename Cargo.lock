@@ -5151,8 +5151,7 @@ dependencies = [
 [[package]]
 name = "oid4vc-core"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b28237c1f0cd915bcd859676e4b2c6049cd40da47de6ec2de04c25d8a0654b38"
+source = "git+https://github.com/impierce/openid4vc?rev=5eca09932c14b6116cc0223ccfc9e4409162145c#5eca09932c14b6116cc0223ccfc9e4409162145c"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5168,6 +5167,7 @@ dependencies = [
  "rand 0.10.4",
  "reqwest 0.13.5",
  "reqwest-middleware",
+ "reqwest-retry",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -5180,8 +5180,7 @@ dependencies = [
 [[package]]
 name = "oid4vc-manager"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2376bbb00ef473fb831eb86164abe7352713f71b55ab7ed3b50c7d8539a8fcb1"
+source = "git+https://github.com/impierce/openid4vc?rev=5eca09932c14b6116cc0223ccfc9e4409162145c#5eca09932c14b6116cc0223ccfc9e4409162145c"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5209,8 +5208,7 @@ dependencies = [
 [[package]]
 name = "oid4vci"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "633e93c916216485c794ea86d3690eb7e7432c70a82728b691f55ea0ee6bc033"
+source = "git+https://github.com/impierce/openid4vc?rev=5eca09932c14b6116cc0223ccfc9e4409162145c#5eca09932c14b6116cc0223ccfc9e4409162145c"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5236,8 +5234,7 @@ dependencies = [
 [[package]]
 name = "oid4vp"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b311c65c56565baba08fcb081ed9fbdfd0a6f821e395b5500587f72b61eba6d"
+source = "git+https://github.com/impierce/openid4vc?rev=5eca09932c14b6116cc0223ccfc9e4409162145c#5eca09932c14b6116cc0223ccfc9e4409162145c"
 dependencies = [
  "anyhow",
  "futures",
@@ -7098,14 +7095,15 @@ dependencies = [
 [[package]]
 name = "siopv2"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3856f2db075ffab2366316ce298962f88db4114213449092bacf431b47d1775"
+source = "git+https://github.com/impierce/openid4vc?rev=5eca09932c14b6116cc0223ccfc9e4409162145c#5eca09932c14b6116cc0223ccfc9e4409162145c"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.23.1",
  "chrono",
  "futures",
  "getset",
+ "identity-kit",
  "is_empty",
  "jsonwebtoken",
  "monostate",

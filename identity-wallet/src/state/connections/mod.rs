@@ -108,8 +108,9 @@ impl Connections {
     /// connection.
     ///
     /// A connection has at least one proof, so a counterparty without one (an unverified OID4VCI issuer before its
-    /// credential was verified, see ADR 0005) cannot become a connection. The connection's key and proofs are replaced by
-    /// the ones just verified, unless it stays an issuer's ([`Connection::stays_issuers`]).
+    /// credential was verified, see ADR 0005) cannot become a connection. The connection's key and display data are
+    /// replaced by the ones just verified, unless it stays an issuer's ([`Connection::stays_issuers`]); its proofs are
+    /// merged with them ([`merge_proofs`]).
     pub fn update_last_interaction_or_insert_new(
         &mut self,
         pending_connection_data: &PendingConnectionData,
@@ -140,7 +141,7 @@ impl Connections {
                 connection.name = name.to_string();
                 connection.url = url.to_string();
                 connection.key = key;
-                connection.proofs = proofs.clone();
+                connection.proofs = merge_proofs(&connection.proofs, proofs);
                 connection.domain_validation = pending_connection_data.domain_validation.clone();
                 connection.linked_verifiable_presentations =
                     pending_connection_data.linked_verifiable_presentations.clone();
@@ -149,6 +150,10 @@ impl Connections {
                     pending_connection_data.ecosystems.clone(),
                     pending_connection_data.ecosystems_check.clone(),
                 );
+            } else if connection.key == key {
+                // A verifier under the issuer's DNS name, such as an `x509_san_dns:` one, is the same party. One found
+                // by a DID that issuers may share is not added to whichever of them was used last.
+                connection.proofs = merge_proofs(&connection.proofs, proofs);
             }
             connection.update_last_interaction_time();
             index
@@ -173,6 +178,30 @@ impl Connections {
 
         Ok(&mut self.0[connection_index])
     }
+}
+
+/// The proofs of a connection with `stored` once the party is verified with `verified`: the proofs just verified replace
+/// the stored ones of the same role, issuer or verifier ([`ProofMethod::is_verifiers`]), and the stored ones of the other
+/// role stay. A party that issues and verifies under one DNS name keeps one connection with both (ADR 0004). Within a
+/// role the latest verification counts, so a party that changed its DID is not held to the old one. A `migrated` proof
+/// is of no known role and is replaced by any verification.
+pub fn merge_proofs(stored: &[Proof], verified: &[Proof]) -> Vec<Proof> {
+    let replaced = |proof: &Proof| {
+        proof.method == ProofMethod::Migrated
+            || verified
+                .iter()
+                .any(|new| new.method.is_verifiers() == proof.method.is_verifiers())
+    };
+    let mut merged: Vec<Proof> = stored
+        .iter()
+        .filter(|proof| !replaced(proof))
+        .chain(verified)
+        .cloned()
+        .collect();
+    // The issuer's proofs first, as an issuer's connection lists them.
+    merged.sort_by_key(|proof| proof.method.is_verifiers());
+    merged.dedup();
+    merged
 }
 
 #[typetag::serde(name = "connections")]
@@ -722,6 +751,78 @@ mod tests {
         assert_eq!(updated.id, first.id);
         assert_eq!(updated.proofs, proofs);
         assert_eq!(connections.0.len(), 1);
+    }
+
+    #[test]
+    fn a_party_that_verifies_and_issues_under_one_dns_name_is_one_connection_with_both_proofs() {
+        let x509 = Identity::X509 {
+            dns_name: "bank.example".to_string(),
+        };
+        let as_verifier = Proof::new(x509.clone(), ProofMethod::SignedRequest);
+        let as_issuer = Proof::new(x509, ProofMethod::CredentialCertificate);
+        let did = Identity::did("did:web:bank.example").unwrap();
+
+        // First met as an `x509_san_dns:` verifier, then as an issuer verified by its credentials' certificate.
+        let mut connections = Connections::new();
+        let first = connections
+            .update_last_interaction_or_insert_new(&pending_connection_data_with(
+                "https://bank.example",
+                "Bank",
+                vec![as_verifier.clone()],
+            ))
+            .unwrap()
+            .clone();
+        let mut issuer = pending_connection_data_with("https://bank.example", "Bank", vec![as_issuer.clone()]);
+        issuer.client_metadata.entity_id = Some("https://bank.example/".to_string());
+        let updated = connections
+            .update_last_interaction_or_insert_new(&issuer)
+            .unwrap()
+            .clone();
+        assert_eq!(updated.id, first.id);
+        assert_eq!(updated.proofs, vec![as_issuer.clone(), as_verifier.clone()]);
+
+        // The verifier again: the connection stays the issuer's, and keeps both proofs.
+        let updated = connections
+            .update_last_interaction_or_insert_new(&pending_connection_data_with(
+                "https://bank.example",
+                "Verifier name",
+                vec![as_verifier.clone()],
+            ))
+            .unwrap()
+            .clone();
+        assert_eq!(updated.name, "Bank");
+        assert_eq!(updated.proofs, vec![as_issuer, as_verifier.clone()]);
+
+        // The issuer moves to a DID document: its own proof is replaced, the verifier's stays.
+        let moved = connections
+            .update_last_interaction_or_insert_new(&issuer_with(
+                &issuer,
+                Proof::new(did.clone(), ProofMethod::WellKnownDidDocument),
+            ))
+            .unwrap()
+            .clone();
+        assert_eq!(
+            moved.proofs,
+            vec![Proof::new(did, ProofMethod::WellKnownDidDocument), as_verifier]
+        );
+        assert_eq!(connections.0.len(), 1);
+    }
+
+    fn issuer_with(issuer: &PendingConnectionData, proof: Proof) -> PendingConnectionData {
+        let mut issuer = issuer.clone();
+        issuer.client_metadata.proofs = vec![proof];
+        issuer
+    }
+
+    #[test]
+    fn a_migrated_proof_is_replaced_by_any_verification() {
+        let did = Identity::did("did:web:bank.example").unwrap();
+        let migrated = Proof::new(did.clone(), ProofMethod::Migrated);
+        let signed_request = Proof::new(did, ProofMethod::SignedRequest);
+        assert_eq!(
+            merge_proofs(&[migrated], std::slice::from_ref(&signed_request)),
+            vec![signed_request]
+        );
     }
 
     #[test]

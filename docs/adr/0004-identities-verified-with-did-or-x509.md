@@ -47,14 +47,15 @@ Federation Entity Identifier, written `openid_federation:<Entity Identifier>` (t
 certificates are renewed and re-keyed while the name stays, and the name is what a trust anchor's name constraints
 cover.
 
-| Method                    | Identity                 | Verified by                                                                     | Key                      |
-| ------------------------- | ------------------------ | ------------------------------------------------------------------------------- | ------------------------ |
-| `well_known_did_document` | DID                      | its DID document, served at `/.well-known/did.json` of the party's DNS name     | DNS name                 |
-| `signed_metadata`         | DNS name                 | `signed_metadata` under an `x5c` chain that validates against a trust anchor    | DNS name                 |
-| `signed_request`          | DID                      | a SIOPv2 or OpenID4VP request signed with a key of the DID                      | DID                      |
-| `entity_configuration`    | Entity Identifier        | an OpenID4VP request signed with a key of its Entity Configuration (ADR 0007)   | Entity Identifier        |
-| `credential_signature`    | DID                      | nothing: the DID that signs the credentials of an issuer not verified otherwise | DNS name                 |
-| `migrated`                | DID or Entity Identifier | a version of UniMe that did not record how (`AppState` version 1)               | DID or Entity Identifier |
+| Method                    | Identity                 | Verified by                                                                                                                                           | Key                      |
+| ------------------------- | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ |
+| `well_known_did_document` | DID                      | its DID document, served at `/.well-known/did.json` of the party's DNS name                                                                           | DNS name                 |
+| `signed_metadata`         | DNS name                 | `signed_metadata` under an `x5c` chain that validates against a trust anchor                                                                          | DNS name                 |
+| `signed_request`          | DID or DNS name          | a SIOPv2 or OpenID4VP request signed with a key of the DID, or an OpenID4VP request signed under an `x5c` chain that validates against a trust anchor | DID or DNS name          |
+| `entity_configuration`    | Entity Identifier        | an OpenID4VP request signed with a key of its Entity Configuration (ADR 0007)                                                                         | Entity Identifier        |
+| `credential_certificate`  | DNS name                 | the issuer's credentials, signed under an `x5c` chain that validates against a trust anchor                                                           | DNS name                 |
+| `credential_signature`    | DID                      | nothing: the DID that signs the credentials of an issuer not verified otherwise                                                                       | DNS name                 |
+| `migrated`                | DID or Entity Identifier | a version of UniMe that did not record how (`AppState` version 1)                                                                                     | DID or Entity Identifier |
 
 A proof joins a connection only when it binds its identity to the connection's key, or is found under the key. The
 wallet never links two identities because they merely occur together. A `credential_signature` verifies nobody: it
@@ -98,9 +99,24 @@ the one that cannot be:
    Signed metadata that verifies but gives no valid metadata is an error, not replaced by the unsigned values. An
    issuer with a `signed_metadata` proof gets no presentation in an Interactive Authorization unless the metadata
    loaded for the offer is signed, since its authorization server is taken from that metadata.
-3. Otherwise an issuer that publishes no DID document is accepted as unverified, and bound to the DID that signs its
-   credential with a `credential_signature` proof ([ADR 0005](0005-unverified-oid4vci-issuers.md)). One whose DID
-   document is unavailable is rejected.
+3. Otherwise an issuer that publishes no DID document is accepted as unverified. Once its credentials arrive:
+   - when UniMe has trust anchors and they are signed under an `x5c` chain (SD-JWT VC §3.5, HAIP 1.0), every one of
+     them must validate against a trust anchor, verify with the leaf's key, have its disclosures match its digests, and
+     have a leaf with the `credential_issuer` URL's host as a DNS name (no wildcard). Its `iss`, when present, must be
+     the `credential_issuer` URL; without `iss` the `credential_issuer` URL must be an origin (no path, port or query),
+     so a credential of one tenant or port of a host cannot vouch for another. The issuer then gets a
+     `credential_certificate` proof of that DNS name. When one credential fails, nothing is stored, unless its `kid`
+     names a DID key: then it is verified with the DID as below. The chain is validated at the wallet's clock; the
+     credential's own `exp`, `nbf` and `iat` are judged as for a DID-signed credential of its format: an SD-JWT is
+     stored whatever they say and shown as expired or not yet valid, a `jwt_vc_json` credential is refused once its
+     `exp` has passed by more than 60 seconds. Signed metadata is refused when its times miss the wallet's clock by more
+     than 60 seconds. Most HAIP issuers publish no `signed_metadata` (the
+     Findynet demo's Authbound and Paradym issuers, 17 Dec 2026), so this is how they are verified;
+   - otherwise, also without trust anchors, it is bound to the DID that signs its credential with a
+     `credential_signature` proof ([ADR 0005](0005-unverified-oid4vci-issuers.md)). A credential with an `x5c` chain
+     and no DID key then fails, as before.
+
+   One whose DID document is unavailable is rejected.
 
 The issuer's connection is keyed by its DNS name in each case.
 
@@ -115,10 +131,17 @@ before.
 
 ### Verifiers
 
-A verifier identified as `x509_san_dns:` or `x509_hash:` needs its signed request verified with the key of its `x5c`
-leaf, and the leaf matched against the client identifier. openid4vc verifies requests only with keys it resolves from
-a DID (`oid4vc_core::Verify`, impierce/openid4vc#210). Until it can, a verifier is verified by a `signed_request` proof
-of its DID, keyed by that DID, and a client identifier that is not a DID is rejected as before.
+A verifier identified as `x509_san_dns:<DNS name>` is verified by a `signed_request` proof of that DNS name, and
+keyed by it. Its OpenID4VP request must be a Request Object signed with the key of its `x5c` leaf, the chain must
+validate against a trust anchor, and the leaf must have the DNS name (no wildcard), which openid4vc checks
+(`ProviderManager::validate_request_with_x509`, impierce/openid4vc#243). The host of its `response_uri` or
+`redirect_uri` must be the DNS name (OpenID4VP 1.0 §5.9.3), and UniMe requires `https` for it. Without trust anchors,
+the request is refused before it is fetched. A key the Request Object names (`kid`, `jwk`) is not looked at, and a
+request signed with a DID under an X.509 prefix is refused (impierce/openid4vc#255). A SIOPv2 request with an X.509
+prefix is refused, as the prefixes are OpenID4VP's.
+
+A verifier identified as `x509_hash:` names a certificate, not a party UniMe can show and find a connection by: its
+request is refused before it is fetched. Any other client identifier that is not a DID is rejected as before.
 
 A verifier identified as `openid_federation:` (ADR 0007) is verified by an `entity_configuration` proof of its Entity
 Identifier, and keyed by it (amends ADR 0007, which identified it by `ClientMetadata.identified_by_entity_id` and stored
@@ -144,7 +167,8 @@ The UI keeps what a party claims apart from what the wallet verified:
 ## Consequences
 
 - Issuers that follow HAIP can be accepted without publishing a DID document, and their identity is still verified
-  before the user accepts the connection.
+  before the user accepts the connection when they sign their metadata. One that does not is verified by the
+  certificate of its credentials, after the user accepted: the prompt shows it as not verified, as under ADR 0005.
 - An issuer keeps its connection when it moves from a DID document to a certificate for the same DNS name, or the other
   way around.
 - The wallet decides which certificate authorities may vouch for an identity. Shipping and updating trust anchors
@@ -157,7 +181,12 @@ The UI keeps what a party claims apart from what the wallet verified:
 - An unverified issuer that signs with a new DID under the same DNS name is refused, where ADR 0005 gave it a
   connection of its own. A version 1 state with two such connections keeps both; the second is refused at its next
   issuance.
-- X.509 verifiers wait for openid4vc to verify requests under `x5c`.
+- X.509 verifiers need an openid4vc release with impierce/openid4vc#243.
+- An X.509 verifier's connection is keyed by its DNS name, as an issuer at that name is: a party that verifies and
+  issues under one DNS name is one connection. Its proofs are merged by role (`ProofMethod::is_verifiers`): a new
+  verification replaces the proofs of its own role and keeps those of the other, and a `migrated` proof gives way to
+  any verification. An unverified issuer at that name is held only to the DIDs of issuer proofs; without one, its DID
+  is bound.
 - UniMe depends on identity-kit 0.5.1, the first release with `x5c` support (impierce/identity-kit#172).
 - Follow-ups: collect every proof an issuer offers rather than the first, and accept its credentials under any of them;
   record the trust anchor that vouched for a `signed_metadata` proof; show in the prompt when a known connection's

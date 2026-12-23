@@ -35,3 +35,12 @@ license = "Apache-2.0"
 repository = "https://github.com/impierce/identity-wallet"
 edition = "2021"
 rust-version = "1.95.0"
+
+# Unreleased openid4vc with X.509 Request Objects (impierce/openid4vc#267), pinned to a commit before
+# the switch to IdentityKit JOSE types. Replace with the next openid4vc release.
+[patch.crates-io]
+oid4vc-core = { git = "https://github.com/impierce/openid4vc", rev = "5eca09932c14b6116cc0223ccfc9e4409162145c" }
+oid4vc-manager = { git = "https://github.com/impierce/openid4vc", rev = "5eca09932c14b6116cc0223ccfc9e4409162145c" }
+oid4vci = { git = "https://github.com/impierce/openid4vc", rev = "5eca09932c14b6116cc0223ccfc9e4409162145c" }
+oid4vp = { git = "https://github.com/impierce/openid4vc", rev = "5eca09932c14b6116cc0223ccfc9e4409162145c" }
+siopv2 = { git = "https://github.com/impierce/openid4vc", rev = "5eca09932c14b6116cc0223ccfc9e4409162145c" }
