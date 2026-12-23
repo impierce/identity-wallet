@@ -14,6 +14,7 @@
     "tauri": "pnpm --filter=unime tauri",
     "tauri:mcp": "pnpm --filter=unime tauri dev --config src-tauri/tauri.mcp.conf.json",
     "test": "pnpm --filter=unime test",
+    "test:browser": "pnpm --filter=unime test:browser",
     "version:bump": "node scripts/bump-version.mjs"
   },
   "devDependencies": {
