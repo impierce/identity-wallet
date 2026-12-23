@@ -10,7 +10,7 @@ use crate::state::{
 };
 use base64::Engine;
 use chrono::{DateTime, Datelike, Duration, Utc};
-use jsonwebtoken::Header;
+use identity_kit::jose::{JwsAlgorithm, JwsHeader};
 use log::info;
 use oid4vc_core::{jwt::encode, utils::did::extract_normalized_did_kid_from_jwt, Subject};
 use openid_federation::{EntityId, FederationClient};
@@ -154,12 +154,9 @@ async fn create_public_link(state: &AppState, credential_id: &str) -> Result<Url
     }
 
     // Compose the JWT header
-    let header = Header {
-        alg: algorithm,
-        typ: Some("JWT".to_string()),
-        kid: Some(credential_subject_id.to_string()),
-        ..Default::default()
-    };
+    let header = JwsHeader::new(algorithm)
+        .with_typ("JWT")
+        .with_kid(credential_subject_id);
 
     // Get the JTI claim from the credential data
     let credential_id = vcr
@@ -309,14 +306,14 @@ struct PublicLinkTokenClaims {
 }
 
 /// Derive the signing algorithm from either a did:key or did:jwk.
-fn algorithm_from_did(did: &str) -> Result<jsonwebtoken::Algorithm, AppError> {
+fn algorithm_from_did(did: &str) -> Result<JwsAlgorithm, AppError> {
     if let Some(multibase) = did.strip_prefix("did:key:z") {
         let bytes = bs58::decode(multibase)
             .into_vec()
             .map_err(|e| AppError::Error(format!("base58 decode error: {e}")))?;
         match (bytes.first(), bytes.get(1)) {
-            (Some(0xed), Some(0x01)) => Ok(jsonwebtoken::Algorithm::EdDSA), // Ed25519
-            (Some(0x12), Some(0x00)) => Ok(jsonwebtoken::Algorithm::ES256), // P-256
+            (Some(0xed), Some(0x01)) => Ok(JwsAlgorithm::EdDSA), // Ed25519
+            (Some(0x12), Some(0x00)) => Ok(JwsAlgorithm::ES256), // P-256
             _ => Err(AppError::Error(format!(
                 "Unsupported did:key multicodec: 0x{:02x}{:02x}",
                 bytes.first().unwrap_or(&0),
@@ -332,8 +329,8 @@ fn algorithm_from_did(did: &str) -> Result<jsonwebtoken::Algorithm, AppError> {
         let jwk: serde_json::Value =
             serde_json::from_slice(&jwk_bytes).map_err(|e| AppError::Error(format!("did:jwk JSON error: {e}")))?;
         match jwk.get("crv").and_then(|v| v.as_str()) {
-            Some("Ed25519") => Ok(jsonwebtoken::Algorithm::EdDSA),
-            Some("P-256") => Ok(jsonwebtoken::Algorithm::ES256),
+            Some("Ed25519") => Ok(JwsAlgorithm::EdDSA),
+            Some("P-256") => Ok(JwsAlgorithm::ES256),
             Some(crv) => Err(AppError::Error(format!("Unsupported did:jwk curve: {crv}"))),
             None => Err(AppError::Error("did:jwk missing 'crv' field".to_string())),
         }
@@ -351,7 +348,6 @@ mod tests {
     use crate::stronghold::StrongholdManager;
     use crate::subject::subject;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use jsonwebtoken::Algorithm;
     use oid4vc_manager::ProviderManager;
     use oid4vci::credential_format_profiles::CredentialFormats;
     use oid4vci::Wallet;
@@ -396,7 +392,7 @@ mod tests {
         .map_err(OID4VCWalletError)?;
 
         let own_did = subject
-            .identifier("did:key", Algorithm::EdDSA)
+            .identifier("did:key", JwsAlgorithm::EdDSA)
             .await
             .map_err(|e| AppError::Error(e.to_string()))?;
 

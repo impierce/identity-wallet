@@ -43,9 +43,11 @@
   let labelInput: HTMLInputElement;
 
   // The credential's metadata, e.g., the favorite status, may change.
-  // ESLint does not understand the reactive statement.
-  // eslint-disable-next-line @typescript-eslint/no-unused-expressions
-  $: ($appState, (credential = loadCredential()));
+  // `void` marks `$appState` as a dependency without the comma operator, which TypeScript 7 rejects.
+  $: {
+    void $appState;
+    credential = loadCredential();
+  }
 
   $: {
     // Use `pageTitleStore` to get page title into layout.

@@ -18,4 +18,19 @@ ignore = [
     # app's own bundled property lists, never untrusted XML.
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
+
+    # crypto-bigint 0.5.5 — timing variability in operations meant to be constant-time; no 0.5.x patch.
+    # Not applicable: no secret key meets this version. It is reached only through `elliptic-curve 0.13`:
+    # `p256 0.13`, which only converts public keys to JWKs here (and signs in tests), and
+    # `k256 <- iota-crypto <- iota_stronghold`, for secp256k1, a curve the wallet holds no keys on. The
+    # wallet's ES256 keys are used in Stronghold through `stronghold_ext` on `p256 0.14`, which is on a
+    # patched `crypto-bigint`.
+    "RUSTSEC-2026-0387",
+
+    # curve25519-dalek 4.1.3 — wrong scalar multiplication on the AVX-512 backend; no 4.x patch. Only
+    # through `ed25519-zebra`/`x25519-dalek <- iota-crypto <- iota_stronghold`. Not applicable: 4.1.3
+    # selects the AVX-512 backend only when compiled with a nightly toolchain, and the app is built with
+    # stable Rust; the mobile apps run on ARM, which has no AVX-512 at all. The other copy, 5.x through
+    # `ed25519-dalek`, is updated to the patched 5.1.0.
+    "RUSTSEC-2026-0620",
 ]

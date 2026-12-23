@@ -2,6 +2,7 @@ use crate::common::{
     assert_state_update::{setup_state_file, setup_stronghold},
     json_example, test_managers, TEST_PASSWORD,
 };
+use identity_kit::jose::{JwsAlgorithm, JwsHeader};
 use identity_kit::status_list::{StatusList, StatusListToken, StatusType};
 use identity_kit::vc::Timestamp;
 use identity_wallet::oid4vc_core::jwt;
@@ -14,7 +15,6 @@ use identity_wallet::state::credentials::VerifiableCredentialRecord;
 use identity_wallet::state::{actions::Action, AppState};
 use identity_wallet::stronghold::StrongholdManager;
 use identity_wallet::subject::Subject;
-use jsonwebtoken::{Algorithm, Header};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -376,11 +376,7 @@ async fn signed_status_list_jwt(subject: Arc<Subject>, uri: &str, idx: u64, expi
     if let Some(expires_at) = expires_at {
         token = token.with_expires_at(expires_at);
     }
-    let header = Header {
-        alg: Algorithm::EdDSA,
-        typ: Some(StatusListToken::TYP.to_string()),
-        ..Default::default()
-    };
+    let header = JwsHeader::new(JwsAlgorithm::EdDSA).with_typ(StatusListToken::TYP);
     jwt::encode(subject, header, &token, "did:key").await.unwrap()
 }
 

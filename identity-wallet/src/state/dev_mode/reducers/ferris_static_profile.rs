@@ -25,7 +25,7 @@ use crate::{
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use jsonwebtoken::Algorithm;
+use identity_kit::jose::JwsAlgorithm;
 use lazy_static::lazy_static;
 use log::info;
 use oid4vc_core::Subject;
@@ -162,14 +162,14 @@ pub async fn load_ferris_profile() -> Result<AppState, AppError> {
     // Producing DIDs (`did:jwk`, `did:key`)
     let did_jwk = subject
         // TODO: make distinction between keys using the same DID Method but different algorithms.
-        .identifier("did:jwk", Algorithm::EdDSA)
+        .identifier("did:jwk", JwsAlgorithm::EdDSA)
         .await
         .map_err(|e| Error(e.to_string()))?;
     state.dids.insert("did:jwk".to_string(), did_jwk);
 
     let did_key = subject
         // TODO: make distinction between keys using the same DID Method but different algorithms.
-        .identifier("did:key", Algorithm::EdDSA)
+        .identifier("did:key", JwsAlgorithm::EdDSA)
         .await
         .map_err(|e| Error(e.to_string()))?;
     state.dids.insert("did:key".to_string(), did_key);

@@ -49,10 +49,10 @@ use oid4vp::{
 )]
 use identity_kit::{
     did::{Did, DidUrl},
+    jose::{JwsAlgorithm, JwsHeader},
     sd_jwt_vc::{KeyBinding, SdJwt, SdJwtVc},
     vc::{EnvelopedVc, Jwt, Presentation as IdentityKitPresentation, PresentationV2},
 };
-use jsonwebtoken::{Algorithm, Header};
 use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -393,7 +393,7 @@ async fn get_vp_token(
     did_method: &str,
     subject_manager: &Arc<Subject>,
     oid4vp_authorization_request: &AuthorizationRequest<Object<OID4VP>>,
-    signing_algorithm: Algorithm,
+    signing_algorithm: JwsAlgorithm,
 ) -> Result<VpToken, AppError> {
     let verifier_audience = oid4vp_authorization_request.body.client_id.to_string();
     let required_nonce = oid4vp_authorization_request.body.extension.nonce.clone();
@@ -446,12 +446,7 @@ async fn get_vp_token(
                         .build()
                         .map_err(|e| AppError::Error(format!("Failed to build VerifiablePresentationJwt: {e}")))?;
 
-                    let jwt_header = Header {
-                        alg: signing_algorithm,
-                        kid: Some(key_id.to_string()),
-                        typ: Some("JWT".to_string()),
-                        ..Default::default()
-                    };
+                    let jwt_header = JwsHeader::new(signing_algorithm).with_typ("JWT").with_kid(key_id);
 
                     let signed_vc_presentation_jwt_string = jwt::encode(
                         subject_manager.clone(),
@@ -553,12 +548,7 @@ async fn get_vp_token(
                         Utc::now(),
                     );
 
-                    let jwt_header = Header {
-                        alg: algorithm,
-                        kid: Some(cnf_kid.to_string()),
-                        typ: Some("JWT".to_string()),
-                        ..Default::default()
-                    };
+                    let jwt_header = JwsHeader::new(algorithm).with_typ("JWT").with_kid(cnf_kid);
 
                     let signed_vcdm2_sd_jwt_presentation_jwt_string =
                         jwt::encode(subject_manager.clone(), jwt_header, &presentation, did_method)
