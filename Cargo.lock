@@ -5281,8 +5281,9 @@ dependencies = [
 
 [[package]]
 name = "oid4vc-core"
-version = "0.10.0"
-source = "git+https://github.com/impierce/openid4vc?rev=e665f1d4876ac21ba90015e500634e044937d08a#e665f1d4876ac21ba90015e500634e044937d08a"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7fdc3c04abc3e3b4fe4e01c042d8245ead4a48be839502c97507a9553759dd6d"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5309,8 +5310,9 @@ dependencies = [
 
 [[package]]
 name = "oid4vc-manager"
-version = "0.11.0"
-source = "git+https://github.com/impierce/openid4vc?rev=e665f1d4876ac21ba90015e500634e044937d08a#e665f1d4876ac21ba90015e500634e044937d08a"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1335c52228d940753e261aea789e3876ba5fa510f5f31d4c8c77f9ee51295df"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5336,8 +5338,9 @@ dependencies = [
 
 [[package]]
 name = "oid4vci"
-version = "0.11.0"
-source = "git+https://github.com/impierce/openid4vc?rev=e665f1d4876ac21ba90015e500634e044937d08a#e665f1d4876ac21ba90015e500634e044937d08a"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96985fbb3e246691bbce5b94676c9286789e3a70ad68c736f1e0a5f37850f651"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5361,8 +5364,9 @@ dependencies = [
 
 [[package]]
 name = "oid4vp"
-version = "0.12.0"
-source = "git+https://github.com/impierce/openid4vc?rev=e665f1d4876ac21ba90015e500634e044937d08a#e665f1d4876ac21ba90015e500634e044937d08a"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d893b40a44dc1ee9aa163bf7523e90f6855c415fca8e82f29b5249a67d76535c"
 dependencies = [
  "anyhow",
  "futures",
@@ -7244,8 +7248,9 @@ dependencies = [
 
 [[package]]
 name = "siopv2"
-version = "0.10.0"
-source = "git+https://github.com/impierce/openid4vc?rev=e665f1d4876ac21ba90015e500634e044937d08a#e665f1d4876ac21ba90015e500634e044937d08a"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b4d269716e85ea66c4608a1f1efcde53565f550c01076c2613d342c68bededb"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8208,7 +8213,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand 2.5.0",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
