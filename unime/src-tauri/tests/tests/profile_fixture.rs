@@ -86,6 +86,26 @@ async fn test_profile_v0_18_0_asks_for_password() {
     assert_eq!(state.profile_settings.profile.unwrap().name, "Fixture Holder");
 }
 
+/// UniMe 0.18.0 wrote the credentials to `state.json` too; they belong in the Stronghold vault only.
+#[tokio::test]
+#[serial_test::serial]
+async fn test_profile_v0_18_0_credentials_are_removed_from_state_file() {
+    let data_dir = setup_profile_fixture(PROFILE_V0_18_0);
+    let state_file = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(data_dir.path().join("state.json")).unwrap()).unwrap()
+    };
+    assert_eq!(state_file()["credentials"].as_array().unwrap().len(), 5);
+
+    // Starting the app is enough, before the wallet is unlocked.
+    handle_actions(vec![get_state()]).await;
+    assert_eq!(state_file()["credentials"], json!([]));
+
+    let state = handle_actions(vec![get_state(), unlock_storage(PROFILE_V0_18_0_PASSWORD)]).await;
+    assert_eq!(state.credentials.len(), 5);
+    assert_eq!(state_file()["credentials"], json!([]));
+    assert!(!state_file().to_string().contains("FIXTURE0001"));
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn test_profile_v0_18_0_unlocks() {
