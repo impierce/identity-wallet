@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use jsonwebtoken::Algorithm;
+use identity_kit::jose::JwsAlgorithm;
 use log::debug;
 use oid4vc_core::Subject;
 
@@ -40,8 +40,8 @@ pub async fn set_preferred_key_type(state: AppState, action: Action) -> Result<A
             .ok_or(AppError::MissingManagerError("identity"))?;
 
         let algorithm = match key_type.as_str() {
-            "EdDSA" => jsonwebtoken::Algorithm::EdDSA,
-            "ES256" => jsonwebtoken::Algorithm::ES256,
+            "EdDSA" => JwsAlgorithm::EdDSA,
+            "ES256" => JwsAlgorithm::ES256,
             _ => return Err(AppError::Error("Unsupported key type".to_string())),
         };
 
@@ -57,7 +57,7 @@ pub async fn set_preferred_key_type(state: AppState, action: Action) -> Result<A
         let supported_subject_syntax_types = preferred_key_types
             .iter()
             .map(String::as_str)
-            .map(Algorithm::from_str)
+            .map(JwsAlgorithm::from_str)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| AppError::Error(e.to_string()))?;
         identity_manager

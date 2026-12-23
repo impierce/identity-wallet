@@ -12,15 +12,14 @@ use crate::{
             actions::refresh_credential_status::RefreshCredentialStatus, CredentialStatus, CredentialStatusType,
             DisplayCredential, VerifiableCredentialRecord,
         },
-        AppState,
+        AppState, SUPPORTED_SIGNING_ALGORITHMS,
     },
     subject::Subject,
 };
 use futures::StreamExt;
 use identity_kit::{status_list::StatusListToken, vc::Jwt};
-use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use log::{info, warn};
-use oid4vc_core::{utils::did::extract_normalized_did_kid_from_jwt, Verify};
+use oid4vc_core::{jwt, utils::did::extract_normalized_did_kid_from_jwt, Verify};
 use reqwest::{header, redirect::Policy};
 use url::Url;
 
@@ -274,7 +273,6 @@ pub async fn fetch_status_list_token(uri: &Url, subject: &Subject) -> Result<Sta
     let jwt = Jwt::new(status_list_jwt.as_str()).map_err(|e| invalid_token(&e))?;
     let (_, status_list_token) = StatusListToken::decode(&jwt).map_err(|e| invalid_token(&e))?;
 
-    let jwt_header = decode_header(&status_list_jwt).map_err(|_| AppError::GetCredentialStatusError)?;
     let key_id =
         extract_normalized_did_kid_from_jwt(&status_list_jwt).map_err(|_| AppError::GetCredentialStatusError)?;
 
@@ -282,19 +280,13 @@ pub async fn fetch_status_list_token(uri: &Url, subject: &Subject) -> Result<Sta
         .public_key(&key_id)
         .await
         .map_err(|_| AppError::GetCredentialStatusError)?;
-    let decoding_key = match jwt_header.alg {
-        Algorithm::EdDSA => DecodingKey::from_ed_der(&public_key),
-        Algorithm::ES256 => DecodingKey::from_ec_der(&public_key),
-        _ => {
-            warn!("Unsupported algorithm: {:?}", jwt_header.alg);
-            return Err(AppError::GetCredentialStatusError);
-        }
-    };
-    let mut validation = Validation::new(jwt_header.alg);
-    validation.set_required_spec_claims(&["sub", "iat"]);
-    validation.validate_exp = false;
-    validation.validate_aud = false;
-    decode::<serde_json::Value>(&status_list_jwt, &decoding_key, &validation).map_err(|e| {
+    jwt::decode::<serde_json::Value>(
+        &status_list_jwt,
+        &public_key,
+        SUPPORTED_SIGNING_ALGORITHMS,
+        subject.jws_verifier(),
+    )
+    .map_err(|e| {
         warn!("The status list token signature does not verify: {e}");
         AppError::GetCredentialStatusError
     })?;
