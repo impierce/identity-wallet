@@ -44,7 +44,6 @@ base64 = "0.22"
 chrono = "0.4"
 identity-wallet = { path = "../../identity-wallet", features = ["test_utils"] }
 identity-kit = { workspace = true, features = ["status-list"] }
-jsonwebtoken.workspace = true
 oid4vci.workspace = true
 rand.workspace = true
 serde = { version = "1.0", features = ["derive"] }

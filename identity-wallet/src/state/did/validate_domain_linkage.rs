@@ -330,8 +330,7 @@ mod tests {
 
     use super::*;
 
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    use jsonwebtoken::{crypto::verify, Algorithm, DecodingKey};
+    use identity_kit::jose::JwsAlgorithm;
     use oid4vc_core::{Sign, Subject, Verify};
 
     use serde_json::json;
@@ -543,7 +542,7 @@ mod tests {
         );
     }
 
-    /// `Subject::public_key` returns the key in the form `jsonwebtoken` verifies with, as openid4vc uses it.
+    /// `Subject::public_key` returns the key that verifies the subject's signatures, as openid4vc uses it.
     #[tokio::test]
     #[serial_test::serial]
     async fn subject_public_keys_verify_its_signatures() {
@@ -552,25 +551,17 @@ mod tests {
         let stronghold_manager = Arc::new(StrongholdManager::create("sup3rSecr3t").unwrap());
         let subject = subject(stronghold_manager.clone()).await.unwrap();
 
-        for algorithm in [Algorithm::EdDSA, Algorithm::ES256] {
+        for algorithm in [JwsAlgorithm::EdDSA, JwsAlgorithm::ES256] {
             let identifier = subject.identifier("did:key", algorithm).await.unwrap();
             let fragment = identifier.split(':').next_back().unwrap();
             let public_key = subject.public_key(&format!("{identifier}#{fragment}")).await.unwrap();
-            let decoding_key = match algorithm {
-                Algorithm::EdDSA => DecodingKey::from_ed_der(&public_key),
-                _ => DecodingKey::from_ec_der(&public_key),
-            };
 
-            let message = URL_SAFE_NO_PAD.encode("foobar");
-            let signature = subject.sign(&message, "did:key", algorithm).await.unwrap();
+            let signature = subject.sign("foobar", "did:key", algorithm).await.unwrap();
 
-            assert!(verify(
-                &URL_SAFE_NO_PAD.encode(signature),
-                message.as_bytes(),
-                &decoding_key,
-                algorithm
-            )
-            .unwrap());
+            subject
+                .jws_verifier()
+                .verify(algorithm, b"foobar", &signature, &public_key)
+                .unwrap();
         }
     }
 }

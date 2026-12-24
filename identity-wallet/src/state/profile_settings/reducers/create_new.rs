@@ -13,7 +13,7 @@ use crate::{
     subject::subject,
 };
 
-use jsonwebtoken::Algorithm;
+use identity_kit::jose::JwsAlgorithm;
 use log::{debug, info};
 use oid4vc_core::Subject as _;
 use oid4vc_manager::ProviderManager;
@@ -62,7 +62,7 @@ pub async fn create_identity(state: AppState, action: Action) -> Result<AppState
 
         let did_jwk = subject
             // TODO: make distinction between keys using the same DID Method but different algorithms.
-            .identifier("did:jwk", Algorithm::EdDSA)
+            .identifier("did:jwk", JwsAlgorithm::EdDSA)
             .await
             .map_err(|e| Error(e.to_string()))?;
         debug!("Generated identifier did:jwk: {did_jwk}");
@@ -70,7 +70,7 @@ pub async fn create_identity(state: AppState, action: Action) -> Result<AppState
 
         let did_key = subject
             // TODO: make distinction between keys using the same DID Method but different algorithms.
-            .identifier("did:key", Algorithm::EdDSA)
+            .identifier("did:key", JwsAlgorithm::EdDSA)
             .await
             .map_err(|e| Error(e.to_string()))?;
         debug!("Generated identifier did:key: {did_key}");

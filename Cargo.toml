@@ -7,20 +7,20 @@ tauri = { version = "2.12.7", features = ["protocol-asset", "rustls-tls"] }
 tauri-build = "2.7.6"
 
 identity-kit = { version = "0.7.0", default-features = false }
-# openid4vc leaves the crypto backend to the application; `aws-lc-rs` is already in the tree through `rustls`.
+# openid-federation leaves the crypto backend to the application; `aws-lc-rs` is already in the tree through `rustls`.
 jsonwebtoken = { version = "12.0", features = ["aws_lc_rs"] }
 log = "^0.4"
-oid4vc-core = "0.10.0"
-oid4vc-manager = "0.11.0"
-oid4vci = "0.11.0"
-oid4vp = "0.12.0"
+oid4vc-core = "0.11.0"
+oid4vc-manager = "0.12.0"
+oid4vci = "0.12.0"
+oid4vp = "0.13.0"
 rand = "0.8"
 rustls = { version = "0.23", features = ["aws-lc-rs"] }
 rustls-platform-verifier = { version = "0.6" }
 webpki-roots = "0.26"
 serde_json = "1.0"
 serial_test = "2.0"
-siopv2 = "0.10.0"
+siopv2 = "0.11.0"
 tempfile = "3.5.0"
 tokio = { version = "1.46", features = ["macros"] }
 wiremock = "0.5"
@@ -35,12 +35,3 @@ license = "Apache-2.0"
 repository = "https://github.com/impierce/identity-wallet"
 edition = "2021"
 rust-version = "1.95.0"
-
-# Unreleased openid4vc with X.509 Request Objects (impierce/openid4vc#267), pinned to a commit before
-# the switch to IdentityKit JOSE types. Replace with the next openid4vc release.
-[patch.crates-io]
-oid4vc-core = { git = "https://github.com/impierce/openid4vc", rev = "5eca09932c14b6116cc0223ccfc9e4409162145c" }
-oid4vc-manager = { git = "https://github.com/impierce/openid4vc", rev = "5eca09932c14b6116cc0223ccfc9e4409162145c" }
-oid4vci = { git = "https://github.com/impierce/openid4vc", rev = "5eca09932c14b6116cc0223ccfc9e4409162145c" }
-oid4vp = { git = "https://github.com/impierce/openid4vc", rev = "5eca09932c14b6116cc0223ccfc9e4409162145c" }
-siopv2 = { git = "https://github.com/impierce/openid4vc", rev = "5eca09932c14b6116cc0223ccfc9e4409162145c" }

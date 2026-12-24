@@ -206,6 +206,10 @@ impl ErrorCause {
                 InvalidResponse
             }
             GetCredentialOfferError(_) => OfferExpired,
+            // The issuer answered, with metadata its certificate vouches for but no wallet can use.
+            GetCredentialIssuerMetadataError(error) if error.is::<crate::x509::InvalidSignedMetadata>() => {
+                InvalidResponse
+            }
             GetCredentialIssuerMetadataError(_)
             | GetAuthorizationServerMetadataError(_)
             | GetAccessTokenError(_)

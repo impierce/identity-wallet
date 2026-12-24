@@ -46,7 +46,8 @@ UNIME_EXTRA_CA_CERTS=/absolute/path/to/test-ca.pem pnpm tauri dev
 
 ## Trusting a test PKI for X.509 identities
 
-Issuers and verifiers identified by an `x5c` certificate chain are verified against `AppState::trust_anchors`
+Issuers identified by an `x5c` certificate chain, through their `signed_metadata` or the certificate of their
+credentials, and `x509_san_dns:` verifiers are verified against `AppState::trust_anchors`
 ([ADR 0004](adr/0004-identities-verified-with-did-or-x509.md)), which a profile reset empties. A debug build adds the CA
 certificates of the PEM file `UNIME_TRUST_ANCHORS` names to them, for a test PKI such as the one a self-hosted
 conformance suite signs its requests under:

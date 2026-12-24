@@ -9,7 +9,6 @@ use identity_kit::{
     vc::Jwt,
 };
 use itertools::Itertools;
-use jsonwebtoken::Algorithm;
 use log::{debug, info};
 use oid4vc_core::Sign;
 use oid4vci::credential_format_profiles::CredentialFormats;
@@ -25,7 +24,7 @@ use crate::{
             VerifiableCredentialRecord,
         },
         user_prompt::CurrentUserPrompt,
-        AppState,
+        AppState, SUPPORTED_SIGNING_ALGORITHMS,
     },
 };
 
@@ -33,26 +32,22 @@ use crate::{
 pub struct SubjectSigner {
     subject: Arc<dyn oid4vc_core::Subject>,
     did_method: String,
-    algorithm: Algorithm,
-    alg: JwsAlgorithm,
+    algorithm: JwsAlgorithm,
 }
 
 impl SubjectSigner {
     pub fn new(
         subject: Arc<dyn oid4vc_core::Subject>,
         did_method: &str,
-        algorithm: Algorithm,
+        algorithm: JwsAlgorithm,
     ) -> Result<Self, AppError> {
-        let alg = match algorithm {
-            Algorithm::EdDSA => JwsAlgorithm::EdDSA,
-            Algorithm::ES256 => JwsAlgorithm::ES256,
-            _ => return Err(AppError::Error(format!("Unsupported signing algorithm {algorithm:?}"))),
-        };
+        if !SUPPORTED_SIGNING_ALGORITHMS.contains(&algorithm) {
+            return Err(AppError::Error(format!("Unsupported signing algorithm {algorithm:?}")));
+        }
         Ok(Self {
             subject,
             did_method: did_method.to_string(),
             algorithm,
-            alg,
         })
     }
 }
@@ -60,7 +55,7 @@ impl SubjectSigner {
 #[async_trait]
 impl Signer for SubjectSigner {
     fn alg(&self) -> JwsAlgorithm {
-        self.alg
+        self.algorithm
     }
 
     fn kid(&self) -> Option<&str> {
@@ -93,8 +88,8 @@ pub async fn sign_self_issued_sd_jwt(
     valid_from: DateTime<Utc>,
 ) -> Result<SelfIssuedSdJwt, AppError> {
     let algorithm = match key_type {
-        "EdDSA" => Algorithm::EdDSA,
-        "ES256" => Algorithm::ES256,
+        "EdDSA" => JwsAlgorithm::EdDSA,
+        "ES256" => JwsAlgorithm::ES256,
         _ => return Err(AppError::Error("Unsupported key type".to_string())),
     };
     let issuer_did =
@@ -314,8 +309,8 @@ mod tests {
             .unwrap();
 
         for (did_method, key_type, algorithm) in [
-            ("did:jwk", "EdDSA", Algorithm::EdDSA),
-            ("did:key", "ES256", Algorithm::ES256),
+            ("did:jwk", "EdDSA", JwsAlgorithm::EdDSA),
+            ("did:key", "ES256", JwsAlgorithm::ES256),
         ] {
             let issuer_did = subject.identifier(did_method, algorithm).await.unwrap();
             let credential_subject = Map::from_iter([("name".to_string(), json!("Ferris"))]);

@@ -96,7 +96,8 @@ the one that cannot be:
    `credential_issuer` URL, and the leaf certificate has that URL's host as a DNS name.
    When the signed metadata verifies, its values take precedence over the unsigned metadata, as OID4VCI 1.0
    §11.2.3 requires: UniMe uses its endpoints and credential configurations, whatever proof it ends up with.
-   Signed metadata that verifies but gives no valid metadata is an error, not replaced by the unsigned values. An
+   Signed metadata that verifies but gives no valid metadata is an error, not replaced by the unsigned values: the
+   issuer is refused when its offer is scanned, before the user is asked to accept anything. An
    issuer with a `signed_metadata` proof gets no presentation in an Interactive Authorization unless the metadata
    loaded for the offer is signed, since its authorization server is taken from that metadata.
 3. Otherwise an issuer that publishes no DID document is accepted as unverified. Once its credentials arrive:
@@ -181,7 +182,6 @@ The UI keeps what a party claims apart from what the wallet verified:
 - An unverified issuer that signs with a new DID under the same DNS name is refused, where ADR 0005 gave it a
   connection of its own. A version 1 state with two such connections keeps both; the second is refused at its next
   issuance.
-- X.509 verifiers need an openid4vc release with impierce/openid4vc#243.
 - An X.509 verifier's connection is keyed by its DNS name, as an issuer at that name is: a party that verifies and
   issues under one DNS name is one connection. Its proofs are merged by role (`ProofMethod::is_verifiers`): a new
   verification replaces the proofs of its own role and keeps those of the other, and a `migrated` proof gives way to
