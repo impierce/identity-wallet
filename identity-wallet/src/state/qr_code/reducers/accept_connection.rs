@@ -428,7 +428,7 @@ async fn x509_verifier_identity(
         .validate_request_with_x509(qr_code_scanned.to_string(), &siopv2::X509Trust::new(resolver))
         .await
         .map_err(|err| {
-            // An error of the download can name the `request_uri`, which gives access to the request (ADR 0003).
+            // A failed download says nothing about the trust in the Verifier.
             if is_fetch_error(&err) {
                 warn!("Could not fetch the request of a Verifier identified by a certificate");
                 return AppError::DownloadAborted("the request of the Verifier could not be fetched");
@@ -457,12 +457,17 @@ async fn x509_verifier_identity(
     }
 }
 
-/// Whether `error` comes from downloading the request, and can name its URL.
+/// Whether `error` comes from downloading the request, and not from verifying it.
+///
+/// Told by the message openid4vc puts on every failed download, as the typed error is not always there: it keeps only
+/// the messages of a `reqwest` error with a URL among its causes, and has no type for an unsuccessful response. The types
+/// cover a download that breaks off in the body, which gets no such message.
 fn is_fetch_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.is::<reqwest::Error>()
             || cause.is::<reqwest_middleware::Error>()
             || cause.is::<reqwest_retry::RetryError>()
+            || cause.to_string().starts_with("Could not fetch the Request Object")
     })
 }
 
@@ -3048,10 +3053,52 @@ qSK+GzoHMODhZt6M0RjEMnJce0uhRANCAASIineSAAd6cZY73foUz6Diwd8hNQjx
             let request_uri = format!("{}/request/secret-session-token", mock_server.uri());
             let request = federation_request(CLIENT_ID, "request_uri", &request_uri);
             let error = parse_qr_code(&state, request).await.unwrap_err();
+            // Not fetched, which says nothing about the trust in the Verifier.
+            assert!(matches!(error, AppError::DownloadAborted(_)), "{error:?}");
             assert!(
                 !format!("{error} {error:?}").contains("secret-session-token"),
                 "{error:?}"
             );
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn a_fetch_error_without_its_typed_cause_is_recognised() {
+            // openid4vc keeps only the messages of a `reqwest` error caused by another one that names a URL, such as an
+            // HTTPS-only client gives for a redirect to `http`. A redirect policy hands that cause in without TLS.
+            let refused = reqwest::Client::builder()
+                .https_only(true)
+                .build()
+                .unwrap()
+                .get("http://verifier.example/request")
+                .send()
+                .await
+                .unwrap_err();
+            let refused = std::sync::Mutex::new(Some(refused));
+            let policy = reqwest::redirect::Policy::custom(move |attempt| match refused.lock().unwrap().take() {
+                Some(refused) => attempt.error(refused),
+                None => attempt.stop(),
+            });
+            let mock_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(302).insert_header("location", "/elsewhere"))
+                .mount(&mock_server)
+                .await;
+            let state = state_trusting("root.pem").await;
+            let identity_manager = state.core_utils.managers.lock().await.identity_manager.take();
+            let provider_manager = identity_manager
+                .unwrap()
+                .provider_manager
+                .with_http_client(reqwest::Client::builder().redirect(policy).build().unwrap());
+            let resolver = crate::x509::resolver(&[fixture("root.pem")]).unwrap();
+
+            let request = federation_request(CLIENT_ID, "request_uri", &format!("{}/request", mock_server.uri()));
+            let error = provider_manager
+                .validate_request_with_x509(request, &siopv2::X509Trust::new(resolver))
+                .await
+                .unwrap_err();
+            assert!(!error.chain().any(|cause| cause.is::<reqwest::Error>()), "{error:?}");
+            assert!(is_fetch_error(&error), "{error:?}");
         }
     }
 }
