@@ -1,6 +1,5 @@
 use crate::state::actions::Action;
 
-use oid4vc_core::authorization_request::{AuthorizationRequest, Object};
 use std::error::Error;
 use uuid::Uuid;
 
@@ -17,8 +16,9 @@ pub enum AppError {
     InvalidActionError { action: Action },
     #[error("No credential found with id: `{0}`")]
     NoCredentialWithIdError(String),
-    #[error("Unable to parse QR code with content: `{0}`")]
-    InvalidQRCodeError(String),
+    /// Without the contents of the QR code: they can hold a request or an offer that grants access (ADR 0003).
+    #[error("Unable to parse QR code")]
+    InvalidQRCodeError,
     #[error("No `{0}` manager found in the state")]
     MissingManagerError(&'static str),
     #[error("{extension} authorization request cannot be validated")]
@@ -42,8 +42,9 @@ pub enum AppError {
     OID4VCWalletError(#[source] anyhow::Error),
     #[error("Error while fetching DID identifier from OID4VC subject")]
     OID4VCSubjectIdentifierError(#[source] anyhow::Error),
-    #[error("Invalid authorization request: {0}")]
-    InvalidAuthorizationRequest(Box<AuthorizationRequest<Object>>),
+    /// Without the request (ADR 0003).
+    #[error("Invalid authorization request")]
+    InvalidAuthorizationRequest,
     #[error("Invalid credential offer")]
     InvalidCredentialOffer(#[source] serde_json::Error),
     #[error("No credential in the wallet matched the DCQL query")]

@@ -342,7 +342,7 @@ async fn parse_qr_code(state: &AppState, qr_code_scanned: String) -> Result<Pars
         (None, None) => provider_manager
             .validate_request(qr_code_scanned.clone())
             .await
-            .map_err(|_| InvalidQRCodeError(qr_code_scanned.clone()))?,
+            .map_err(|_| InvalidQRCodeError)?,
     };
 
     // A request UniMe can read and trust, but must not answer with credentials: the Verifier gets an Authorization
@@ -396,7 +396,7 @@ async fn parse_qr_code(state: &AppState, qr_code_scanned: String) -> Result<Pars
             federation_verifier,
         ))
     } else {
-        Err(InvalidAuthorizationRequest(Box::new(generic_authorization_request)))
+        Err(InvalidAuthorizationRequest)
     }
 }
 
@@ -1471,7 +1471,9 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(result, Err(InvalidQRCodeError(payload)) if payload == "invalid payload"));
+        let error = result.unwrap_err();
+        assert!(matches!(error, InvalidQRCodeError), "{error:?}");
+        assert!(!format!("{error} {error:?}").contains("invalid payload"), "{error:?}");
     }
 
     #[tokio::test]

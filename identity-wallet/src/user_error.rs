@@ -199,9 +199,7 @@ impl ErrorCause {
 
         use ErrorCause::*;
         match error {
-            InvalidQRCodeError(_) | InvalidAuthorizationRequest(_) | OID4VCAuthorizationRequestError { .. } => {
-                InvalidQrCode
-            }
+            InvalidQRCodeError | InvalidAuthorizationRequest | OID4VCAuthorizationRequestError { .. } => InvalidQrCode,
             InvalidCredentialOffer(_) | MissingCredentialOfferError(_) | UnknownCredentialConfigurationIdError(_) => {
                 InvalidResponse
             }
@@ -348,10 +346,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_the_error_variant() {
-        assert_eq!(
-            cause(InvalidQRCodeError("not a request".to_string())),
-            ErrorCause::InvalidQrCode
-        );
+        assert_eq!(cause(InvalidQRCodeError), ErrorCause::InvalidQrCode);
         assert_eq!(
             cause(StrongholdLoadingError(anyhow::anyhow!("invalid snapshot"))),
             ErrorCause::WrongPassword
