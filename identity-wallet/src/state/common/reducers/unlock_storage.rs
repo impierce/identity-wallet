@@ -9,7 +9,7 @@ use crate::state::{AppState, SUPPORTED_DID_METHODS, SUPPORTED_SIGNING_ALGORITHMS
 use crate::stronghold::StrongholdManager;
 use crate::subject::subject;
 
-use log::{debug, info};
+use log::{debug, info, warn};
 use oid4vc_manager::ProviderManager;
 use oid4vci::Wallet;
 use std::sync::Arc;
@@ -20,6 +20,14 @@ pub async fn unlock_storage(state: AppState, action: Action) -> Result<AppState,
         let mut state_guard = state.core_utils.managers.lock().await;
 
         let stronghold_manager = Arc::new(StrongholdManager::load(&password).map_err(StrongholdLoadingError)?);
+
+        // A wallet created by an earlier version lacks the keys added since, such as the ML-DSA-65 key. Without them
+        // the wallet works as before, so a failure does not stop the unlock.
+        match stronghold_manager.generate_missing_keys() {
+            Ok(generated) if !generated.is_empty() => info!("Generated missing keys: {generated:?}"),
+            Ok(_) => {}
+            Err(error) => warn!("Failed to generate missing keys: {error:#}"),
+        }
 
         let subject = subject(stronghold_manager.clone())
             .await
